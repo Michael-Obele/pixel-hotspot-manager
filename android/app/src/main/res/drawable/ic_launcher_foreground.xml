@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- No.8 Scan & Signal mark, transformed from src/lib/assets/brand/phm-logo.svg
+     (48-grid -> 108dp viewport, scale 1.75 about centre, inside the 66dp safe zone).
+     White strokes: tinted by the system for the API 33 monochrome/themed layer. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <path
+        android:pathData="M26,45.25 V29.5 a5.25,5.25 0 0,1 5.25,-5.25 h14 M45.25,24.25 h14 a5.25,5.25 0 0,1 5.25,5.25 v15.75 M82,62.75 v15.75 a5.25,5.25 0 0,1 -5.25,5.25 h-14 M45.25,83.75 H34.75 a5.25,5.25 0 0,1 -5.25,-5.25 v-15.75"
+        android:strokeWidth="9.63"
+        android:strokeColor="#FFFFFF"
+        android:strokeLineCap="round"
+        android:fillColor="#00000000" />
+    <path
+        android:pathData="M39.83,48.05 A19.25,19.25 0 0,1 68.18,48.05"
+        android:strokeWidth="9.63"
+        android:strokeColor="#FFFFFF"
+        android:strokeLineCap="round"
+        android:fillColor="#00000000" />
+    <path
+        android:pathData="M61.35,61 A7.35,7.35 0 1,1 61.34,61.01 Z"
+        android:fillColor="#FFFFFF" />
+</vector>

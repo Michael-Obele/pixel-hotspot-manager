@@ -1,8 +1,7 @@
 <script lang="ts">
 	import { goto } from '$app/navigation';
-	import { Chip, Chips, List, ListItem } from 'material/svelte';
+	import { Chip, Chips } from 'material/svelte';
 	import { db, type DeviceRecord, type SessionRecord } from '#lib/stores.js';
-	import { rowKeydown } from '#lib/rows.js';
 
 	let selected = $state<string>('all');
 
@@ -90,18 +89,19 @@
 				: 'No sessions recorded for this device yet.'}
 		</p>
 	{:else}
-		<List>
-			{#each filtered as session (session.id ?? session.joinedAt)}
-				<ListItem
-					class="history-row"
-					tabindex={0}
-					onclick={() => goto(`/device/${encodeURIComponent(session.fingerprint)}`)}
-					onkeydown={(event) => rowKeydown(event, session.fingerprint)}
-					headline={deviceLabel(session.fingerprint)}
-					supportingText={sessionSupporting(session)}
-				/>
-			{/each}
-		</List>
+		{#each filtered as session (session.id ?? session.joinedAt)}
+			<button
+				type="button"
+				class="history-row-btn"
+				aria-label={`View ${deviceLabel(session.fingerprint)}`}
+				onclick={() => goto(`/device/${encodeURIComponent(session.fingerprint)}`)}
+			>
+				<span class="row-text">
+					<span class="headline">{deviceLabel(session.fingerprint)}</span>
+					<span class="supporting">{sessionSupporting(session)}</span>
+				</span>
+			</button>
+		{/each}
 	{/if}
 </main>
 
@@ -123,11 +123,42 @@
 	.subtle {
 		color: var(--mtrl-sys-color-on-surface-variant);
 	}
-	:global(.history-row) {
+	/* Plain button rows: library ListItem has no reliable click event. */
+	.history-row-btn {
+		display: flex;
+		align-items: center;
+		width: 100%;
+		min-height: 56px;
+		margin: 0;
+		padding: 10px 16px;
+		border: 0;
+		border-radius: 8px;
+		background: none;
+		font: inherit;
+		color: inherit;
+		text-align: left;
 		cursor: pointer;
 	}
-	:global(.history-row:focus-visible) {
+	.history-row-btn:focus-visible {
 		outline: 2px solid var(--mtrl-sys-color-primary);
-		outline-offset: 2px;
+		outline-offset: -2px;
+	}
+	.row-text {
+		display: flex;
+		flex-direction: column;
+		gap: 2px;
+		min-width: 0;
+	}
+	.headline {
+		font-size: 16px;
+		line-height: 1.35;
+		color: var(--mtrl-sys-color-on-surface);
+		overflow-wrap: anywhere;
+	}
+	.supporting {
+		font-size: 14px;
+		line-height: 1.4;
+		color: var(--mtrl-sys-color-on-surface-variant);
+		overflow-wrap: anywhere;
 	}
 </style>

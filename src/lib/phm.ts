@@ -313,6 +313,28 @@ export async function syncWatchConfig(): Promise<void> {
 }
 
 /**
+ * Blocks rotation-suspect MACs returned by upsertSeenClients (see
+ * rotation.ts for the gate). Returns the MACs actually blocked.
+ * Never throws; failures are logged so a bad block cannot break polling.
+ */
+export async function autoBlockSuspects(macs: readonly string[]): Promise<string[]> {
+	const blockedNow: string[] = [];
+	for (const mac of macs) {
+		try {
+			const result = await Phm.blockClient({ mac });
+			if (result.ok) {
+				blockedNow.push(mac);
+			} else {
+				console.warn('auto-block suspect failed', mac, result.reason ?? result.error ?? 'unknown');
+			}
+		} catch (e) {
+			console.warn('auto-block suspect threw', mac, e);
+		}
+	}
+	return blockedNow;
+}
+
+/**
  * Reconciles the plugin presence journal into TS sessions/events.
  * Idempotent against the foreground diff logic: a join is skipped when a
  * session is already open for the fingerprint, a leave is skipped when no

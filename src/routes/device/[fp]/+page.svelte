@@ -4,7 +4,7 @@
 	import { page } from '$app/state';
 	import * as v from 'valibot';
 	import { Button, Card, Dialog, List, ListItem, Snackbar, TextField } from 'material/svelte';
-	import { Phm, PhmValidated, syncWatchConfig, type PhmClient } from '#lib/phm.js';
+	import { Phm, PhmValidated, autoBlockSuspects, syncWatchConfig, type PhmClient } from '#lib/phm.js';
 	import {
 		db,
 		getSettings,
@@ -125,7 +125,8 @@
 			const result = await PhmValidated.probeNow();
 			if (!result.degradedReason) {
 				currentClient = result.clients.find((c) => c.fingerprint === fp);
-				await upsertSeenClients(result.clients, undefined, new Set(blockedMacs.map((m) => m.toLowerCase())));
+				const autoMacs = await upsertSeenClients(result.clients, undefined, new Set(blockedMacs.map((m) => m.toLowerCase())));
+				if (autoMacs.length && (await autoBlockSuspects(autoMacs)).length) await refreshBlocked();
 			} else {
 				currentClient = undefined;
 			}
@@ -273,6 +274,10 @@
 					<div class="banner-body">
 						<p>
 							Possible return of {suspectName()}
+						</p>
+						<p class="subtle">
+							If this is your device: on it, set this hotspot's Wi-Fi privacy to “Use device MAC” so its
+							address stops rotating — then a block will stick permanently.
 						</p>
 						<Button onclick={() => (confirmOpen = true)}>Block this device</Button>
 					</div>

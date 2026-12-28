@@ -139,6 +139,8 @@
 									<path d={ICON_PATHS.arrowBack} />
 								</svg>
 							</IconButton>
+						{:else}
+							<img src={favicon} alt="" width="28" height="28" style="display:block" />
 						{/if}
 					{/snippet}
 					{#snippet trailing()}
@@ -176,6 +178,7 @@
 		{#snippet main()}
 			{#if showOnboarding}
 				<main class="onboarding">
+					<img class="brand" src={favicon} alt="" width="72" height="72" />
 					<h1>Pixel Hotspot Manager</h1>
 					<p>
 						Pixel Hotspot Manager shows which devices are connected to this phone's hotspot right
@@ -219,6 +222,10 @@
 	.onboarding h1 {
 		font-size: 24px;
 		font-weight: 500;
+	}
+	.brand {
+		display: block;
+		margin-bottom: 4px;
 	}
 	.actions {
 		display: flex;

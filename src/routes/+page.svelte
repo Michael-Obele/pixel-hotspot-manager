@@ -1,11 +1,12 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
 	import { goto } from '$app/navigation';
-	import { Button, Card, List, ListItem, Progress } from 'material/svelte';
+	import { Button, Card, Dialog, Progress, Snackbar } from 'material/svelte';
 	import type { PluginListenerHandle } from '@capacitor/core';
 	import {
 		Phm,
 		PhmValidated,
+		autoBlockSuspects,
 		reconcileJournal,
 		syncWatchConfig,
 		type PhmCapabilities,
@@ -20,7 +21,6 @@
 		type SettingsRecord
 	} from '#lib/stores.js';
 	import { vendorForMac } from '#lib/oui.js';
-	import { rowKeydown } from '#lib/rows.js';
 	import { refreshSignal, setPresence } from '#lib/presence.svelte.js';
 
 	let loading = $state(true);
@@ -30,6 +30,24 @@
 	let currentClients = $state<PhmClient[]>([]);
 	let degradedReason = $state<string | null>(null);
 	let settings = $state<SettingsRecord | null>(null);
+	let blockedMacs = $state<string[]>([]);
+	let snackbarOpen = $state(false);
+	let snackbarMessage = $state('');
+	let selected = $state<{
+		fingerprint: string;
+		mac: string;
+		ip: string | null;
+		headline: string;
+		vendor: string;
+		status: string;
+	} | null>(null);
+	const selectedBlocked = $derived.by(() => {
+		const s = selected;
+		if (!s) return false;
+		return blockedMacs.some(
+			(b) => b.toLowerCase() === s.mac.toLowerCase() || b.toLowerCase() === s.fingerprint.toLowerCase()
+		);
+	});
 
 	const live = liveDevices();
 	const storeError = $derived(live.error ? (live.error instanceof Error ? live.error.message : String(live.error)) : null);
@@ -40,12 +58,87 @@
 	async function fetchBlockedSet(): Promise<Set<string>> {
 		try {
 			const result = await Phm.getBlockedMacs();
+			blockedMacs = result.degradedReason ? [] : result.macs;
 			return result.degradedReason
 				? new Set()
 				: new Set(result.macs.map((m) => m.toLowerCase()));
 		} catch {
+			blockedMacs = [];
 			return new Set();
 		}
+	}
+
+	function showSnack(message: string): void {
+		snackbarMessage = message;
+		snackbarOpen = true;
+	}
+
+	async function copyValue(label: string, value: string): Promise<void> {
+		try {
+			await navigator.clipboard.writeText(value);
+		} catch {
+			const ta = document.createElement('textarea');
+			ta.value = value;
+			ta.style.position = 'fixed';
+			ta.style.opacity = '0';
+			document.body.appendChild(ta);
+			ta.select();
+			try {
+				document.execCommand('copy');
+			} finally {
+				ta.remove();
+			}
+		}
+		showSnack(`Copied ${label}`);
+	}
+
+	function selectConnected(client: PhmClient): void {
+		selected = {
+			fingerprint: client.fingerprint,
+			mac: client.mac,
+			ip: client.ip ?? null,
+			headline: headlineFor(client),
+			vendor: deviceFor(client)?.vendor || vendorForMac(client.mac),
+			status: 'Connected'
+		};
+	}
+
+	function selectRecent(device: DeviceRecord): void {
+		selected = {
+			fingerprint: device.fingerprint,
+			mac: device.macs.at(-1) ?? device.fingerprint,
+			ip: device.lastIp ?? null,
+			headline: recentHeadline(device),
+			vendor: device.vendor || 'Unknown vendor',
+			status: 'Recently seen'
+		};
+	}
+
+	function viewSelectedDetails(): void {
+		if (!selected) return;
+		const fp = selected.fingerprint;
+		selected = null;
+		void goto(`/device/${encodeURIComponent(fp)}`);
+	}
+
+	async function toggleSelectedBlock(): Promise<void> {
+		if (!selected) return;
+		const mac = selected.mac;
+		const wasBlocked = selectedBlocked;
+		try {
+			const result = wasBlocked ? await Phm.unblockClient({ mac }) : await Phm.blockClient({ mac });
+			showSnack(
+				result.ok
+					? wasBlocked
+						? 'Device unblocked'
+						: 'Device blocked'
+					: `Failed: ${result.reason ?? result.error ?? 'unknown reason'}`
+			);
+		} catch (e) {
+			showSnack(`Failed: ${e instanceof Error ? e.message : String(e)}`);
+		}
+		selected = null;
+		await refreshAll(true);
 	}
 
 	function suspectSuffix(client: PhmClient): string {
@@ -159,7 +252,8 @@
 			if (!probe.degradedReason) {
 				currentClients = probe.clients;
 				setPresence(probe.clients.map((c) => c.fingerprint));
-				await upsertSeenClients(probe.clients, undefined, await fetchBlockedSet());
+				const autoMacs = await upsertSeenClients(probe.clients, undefined, await fetchBlockedSet());
+				if (autoMacs.length) await autoBlockSuspects(autoMacs);
 			} else {
 				currentClients = [];
 				setPresence([]);
@@ -188,7 +282,8 @@
 			if (!probe.degradedReason) {
 				currentClients = probe.clients;
 				setPresence(probe.clients.map((c) => c.fingerprint));
-				await upsertSeenClients(probe.clients, undefined, await fetchBlockedSet());
+				const autoMacs = await upsertSeenClients(probe.clients, undefined, await fetchBlockedSet());
+				if (autoMacs.length) await autoBlockSuspects(autoMacs);
 			} else {
 				currentClients = [];
 				setPresence([]);
@@ -320,41 +415,86 @@
 			{#if connected.length === 0}
 				<p class="subtle">No devices connected right now</p>
 			{:else}
-				<List>
-					{#each connected as client (client.fingerprint)}
-						<ListItem
-							class="device-row"
-							tabindex={0}
-							onclick={() => goto(`/device/${encodeURIComponent(client.fingerprint)}`)}
-							onkeydown={(event) => rowKeydown(event, client.fingerprint)}
-							headline={headlineFor(client)}
-							supportingText={`${client.ip ?? 'no IP'} · ${deviceFor(client)?.vendor || vendorForMac(client.mac)} · seen ${relativeTime(client.lastSeenAt)}${suspectSuffix(client)}`}
-							leadingAvatar={initialsFor(headlineFor(client))}
-						/>
-					{/each}
-				</List>
+				{#each connected as client (client.fingerprint)}
+					<button
+						type="button"
+						class="device-row"
+						aria-label={`Actions for ${headlineFor(client)}`}
+						onclick={() => selectConnected(client)}
+					>
+						<span class="avatar" aria-hidden="true">{initialsFor(headlineFor(client))}</span>
+						<span class="row-text">
+							<span class="headline">{headlineFor(client)}</span>
+							<span class="supporting"
+								>{client.ip ?? 'no IP'} · {deviceFor(client)?.vendor || vendorForMac(client.mac)} ·
+								seen {relativeTime(client.lastSeenAt)}{suspectSuffix(client)}</span
+							>
+						</span>
+					</button>
+				{/each}
 			{/if}
 		</section>
 
 		{#if recent.length > 0}
 			<section aria-label="Recently seen devices">
 				<h2>Recently seen</h2>
-				<List>
-					{#each recent as device (device.fingerprint)}
-						<ListItem
-							class="device-row"
-							tabindex={0}
-							onclick={() => goto(`/device/${encodeURIComponent(device.fingerprint)}`)}
-							onkeydown={(event) => rowKeydown(event, device.fingerprint)}
-							headline={recentHeadline(device)}
-							supportingText={`${device.macs.at(-1) ?? device.fingerprint} · ${device.vendor || 'Unknown vendor'} · seen ${relativeTime(device.lastSeenAt)}`}
-							leadingAvatar={initialsFor(recentHeadline(device))}
-						/>
-					{/each}
-				</List>
+				{#each recent as device (device.fingerprint)}
+					<button
+						type="button"
+						class="device-row"
+						aria-label={`Actions for ${recentHeadline(device)}`}
+						onclick={() => selectRecent(device)}
+					>
+						<span class="avatar" aria-hidden="true">{initialsFor(recentHeadline(device))}</span>
+						<span class="row-text">
+							<span class="headline">{recentHeadline(device)}</span>
+							<span class="supporting"
+								>{device.macs.at(-1) ?? device.fingerprint} · {device.vendor || 'Unknown vendor'} ·
+								seen {relativeTime(device.lastSeenAt)}</span
+							>
+						</span>
+					</button>
+				{/each}
 			</section>
 		{/if}
 	{/if}
+<Dialog
+	open={selected !== null}
+	headline={selected?.headline ?? ''}
+	onclose={() => (selected = null)}
+>
+	{#if selected}
+		<p class="subtle dialog-info">
+			{selected.status}{selectedBlocked ? ' · Blocked' : ''}
+		</p>
+		<p class="subtle dialog-info">{selected.mac} · {selected.ip ?? 'no IP'} · {selected.vendor}</p>
+		<!-- Actions live in the body as stacked rows, NOT the footer snippet:
+		     the footer lays buttons out in one non-wrapping row, so 4 buttons
+		     overflowed the dialog on phone widths. Keep footers to <=2 buttons. -->
+		<div class="actions-list">
+			<button type="button" class="action-row" onclick={viewSelectedDetails}>View details</button>
+			<button type="button" class="action-row" onclick={toggleSelectedBlock}>
+				{selectedBlocked ? 'Unblock' : 'Block'} device
+			</button>
+			<button type="button" class="action-row" onclick={() => selected && copyValue('MAC', selected.mac)}>
+				Copy MAC
+			</button>
+			<button
+				type="button"
+				class="action-row"
+				disabled={!selected.ip}
+				onclick={() => selected?.ip && copyValue('IP', selected.ip)}
+			>
+				Copy IP
+			</button>
+		</div>
+	{/if}
+	{#snippet actions()}
+		<Button onclick={() => (selected = null)}>Close</Button>
+	{/snippet}
+</Dialog>
+
+<Snackbar bind:open={snackbarOpen} message={snackbarMessage} />
 </main>
 
 <style>
@@ -388,11 +528,90 @@
 	.degraded-title {
 		font-weight: 500;
 	}
-	:global(.device-row) {
+	/* Plain button rows on purpose: the library List only renders direct
+	   *-item children and ListItem has no reliable click event, so interactive
+	   rows cannot be built from List/ListItem (see tap-test regression). */
+	.device-row {
+		display: flex;
+		align-items: center;
+		gap: 16px;
+		width: 100%;
+		min-height: 64px;
+		margin: 0;
+		padding: 10px 16px;
+		border: 0;
+		border-radius: 8px;
+		background: none;
+		font: inherit;
+		color: inherit;
+		text-align: left;
 		cursor: pointer;
 	}
-	:global(.device-row:focus-visible) {
+	.device-row:focus-visible {
 		outline: 2px solid var(--mtrl-sys-color-primary);
-		outline-offset: 2px;
+		outline-offset: -2px;
+	}
+	.avatar {
+		flex: none;
+		width: 40px;
+		height: 40px;
+		border-radius: 50%;
+		background: var(--mtrl-sys-color-primary-container);
+		color: var(--mtrl-sys-color-on-primary-container);
+		display: grid;
+		place-items: center;
+		font-size: 15px;
+		font-weight: 500;
+	}
+	.row-text {
+		display: flex;
+		flex-direction: column;
+		gap: 2px;
+		min-width: 0;
+	}
+	.headline {
+		font-size: 16px;
+		line-height: 1.35;
+		color: var(--mtrl-sys-color-on-surface);
+		overflow-wrap: anywhere;
+	}
+	.supporting {
+		font-size: 14px;
+		line-height: 1.4;
+		color: var(--mtrl-sys-color-on-surface-variant);
+		overflow-wrap: anywhere;
+	}
+	.dialog-info {
+		overflow-wrap: anywhere;
+	}
+	.actions-list {
+		display: flex;
+		flex-direction: column;
+		gap: 4px;
+		margin-top: 12px;
+	}
+	.action-row {
+		display: flex;
+		align-items: center;
+		width: 100%;
+		min-height: 48px;
+		margin: 0;
+		padding: 0 12px;
+		border: 0;
+		border-radius: 8px;
+		background: none;
+		font: inherit;
+		font-size: 15px;
+		font-weight: 500;
+		color: var(--mtrl-sys-color-primary);
+		text-align: left;
+		cursor: pointer;
+	}
+	.action-row:active {
+		background: var(--mtrl-sys-color-secondary-container);
+	}
+	.action-row:disabled {
+		opacity: 0.38;
+		cursor: default;
 	}
 </style>

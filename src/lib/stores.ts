@@ -1,5 +1,6 @@
 import { createReactiveDB } from 'svelte-idb/svelte';
 import { vendorForMac } from './oui.js';
+import { evaluateRotationSuspect } from './rotation.js';
 
 /**
  * Local data layer (svelte-idb, database `phm`). This module is the only
@@ -23,6 +24,8 @@ export type DeviceRecord = {
 	lastSeenAt: string;
 	known: boolean;
 	notes: string;
+	/** Last IP seen for this device; rotation-link signal (see rotation.ts). */
+	lastIp?: string;
 	/** Fingerprint of a blocked/known device this may be a rotation return of. */
 	suspectOf?: string;
 };
@@ -127,6 +130,7 @@ export function mergeDeviceRecord(
 		lastSeenAt: client.lastSeenAt ?? nowIso,
 		known: existing?.known ?? false,
 		notes: existing?.notes ?? '',
+		lastIp: client.ip?.trim() ? client.ip.trim() : existing?.lastIp,
 		suspectOf: existing?.suspectOf
 	};
 }
@@ -150,15 +154,19 @@ export function diffSessions(
 
 // Serialise upserts: overlapping cycles (poll tick + event listener) chain
 // here so getAll -> put -> add sequences cannot interleave into duplicates.
-let upsertChain: Promise<void> = Promise.resolve();
+let upsertChain: Promise<unknown> = Promise.resolve();
 
+/**
+ * Returns MACs the caller should auto-block: rotation suspects that cleared
+ * the conservative gate in rotation.ts. Empty unless a suspect was linked.
+ */
 export function upsertSeenClients(
 	clients: SeenClient[],
 	nowIso: string = new Date().toISOString(),
 	blockedMacs: ReadonlySet<string> = new Set()
-): Promise<void> {
+): Promise<string[]> {
 	const run = upsertChain.then(() => upsertSeenClientsInner(clients, nowIso, blockedMacs));
-	upsertChain = run.catch(() => {});
+	upsertChain = run.catch(() => []);
 	return run;
 }
 
@@ -166,33 +174,51 @@ async function upsertSeenClientsInner(
 	clients: SeenClient[],
 	nowIso: string,
 	blockedMacs: ReadonlySet<string> = new Set()
-): Promise<void> {
+): Promise<string[]> {
 	const seenFingerprints = new Set<string>();
 	const byFingerprint = new Map<string, DeviceRecord>();
 	for (const device of (await db.devices.getAll()) as unknown as DeviceRecord[]) {
 		byFingerprint.set(device.fingerprint, device);
 	}
 	const blockedSet = new Set([...blockedMacs].map((m) => m.toLowerCase()));
+	const autoBlockMacs: string[] = [];
+	const autoBlockTargets = new Map<string, string>();
 	for (const client of clients) {
 		if (!client.fingerprint || !client.mac) continue;
 		seenFingerprints.add(client.fingerprint);
 		const existing = byFingerprint.get(client.fingerprint);
 		const merged = mergeDeviceRecord(existing, client, nowIso);
-		// Rotation-suspect linking (M9): a NEW fingerprint with a non-empty
-		// hostname that exactly matches (case-insensitive) a blocked or known
-		// device's hostname is flagged as a possible return of that device.
-		// Never auto-clears, never auto-blocks; empty hostnames never link.
+		// Rotation-suspect linking (M9 + auto-reblock gate, see rotation.ts):
+		// a NEW fingerprint whose hostname exactly matches a blocked or known
+		// device may be its return with a rotated MAC. Hostname-only links
+		// stay manual (banner); auto-block needs a blocked target, a locally
+		// administered new MAC, and IP-match or a recent rejoin. Never clears.
 		if (!existing && merged.hostname) {
-			const candidates = [...byFingerprint.values()]
-				.filter(
-					(o) =>
-						o.fingerprint !== merged.fingerprint &&
-						o.hostname &&
-						o.hostname.toLowerCase() === merged.hostname.toLowerCase() &&
-						(blockedSet.has(o.fingerprint.toLowerCase()) || o.known)
-				)
-				.sort((a, b) => a.fingerprint.localeCompare(b.fingerprint));
-			if (candidates[0]) merged.suspectOf = candidates[0].fingerprint;
+			const candidates = [...byFingerprint.values()].map((o) => ({
+				fingerprint: o.fingerprint,
+				hostname: o.hostname,
+				lastIp: o.lastIp,
+				lastSeenAt: o.lastSeenAt,
+				known: o.known,
+				blocked: blockedSet.has(o.fingerprint.toLowerCase())
+			}));
+			const verdict = evaluateRotationSuspect(
+				{
+					fingerprint: merged.fingerprint,
+					mac: client.mac,
+					hostname: merged.hostname,
+					ip: client.ip,
+					firstSeenAt: client.firstSeenAt,
+					lastSeenAt: client.lastSeenAt
+				},
+				candidates,
+				nowIso
+			);
+			if (verdict.suspectOf) merged.suspectOf = verdict.suspectOf;
+			if (verdict.autoBlock && verdict.suspectOf && !blockedSet.has(client.fingerprint.toLowerCase())) {
+				autoBlockMacs.push(client.mac);
+				autoBlockTargets.set(client.mac, verdict.suspectOf);
+			}
 		}
 		byFingerprint.set(client.fingerprint, merged);
 		await db.devices.put(merged);
@@ -234,6 +260,15 @@ async function upsertSeenClientsInner(
 			detail: device ? `left ${device.macs.at(-1) ?? fp}` : 'left'
 		});
 	}
+	for (const mac of autoBlockMacs) {
+		await db.events.add({
+			kind: 'auto-blocked-suspect',
+			fingerprint: mac.toLowerCase(),
+			at: nowIso,
+			detail: `auto-blocked as possible rotation return of ${autoBlockTargets.get(mac) ?? 'a blocked device'}`
+		});
+	}
+	return autoBlockMacs;
 }
 
 export async function renameDevice(fingerprint: string, name: string): Promise<void> {
