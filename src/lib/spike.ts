@@ -46,6 +46,27 @@ export interface BoundConnectSweepResult extends ConnectSweepResult {
 	networks: BoundNetworkCandidate[];
 }
 
+export interface ShizukuMethodInfo {
+	where: string;
+	name: string;
+	parameters: string[];
+	declaringClass: string;
+	signature: string;
+}
+
+export interface ShizukuServiceResult {
+	result: string;
+	output?: string;
+	events?: string[];
+	methods?: ShizukuMethodInfo[];
+	count?: number;
+	binderProxy?: string;
+	mac?: string;
+	methodTried?: string;
+	attempts?: DisconnectAttempt[];
+	error?: string;
+}
+
 export interface ShizukuArpResult {
 	result: string;
 	output?: string;
@@ -178,6 +199,10 @@ export interface SpikePlugin {
 	trialShizukuArp(): Promise<ShizukuArpResult>;
 	trialBoundConnect(options: { ip: string; port: number }): Promise<BoundConnectResult>;
 	trialBoundConnectSweep(): Promise<BoundConnectSweepResult>;
+	trialShizukuServiceArp(): Promise<ShizukuServiceResult>;
+	trialShizukuSoftAp(): Promise<ShizukuServiceResult>;
+	trialShizukuMethodList(): Promise<ShizukuServiceResult>;
+	trialShizukuDisconnect(options: { mac: string }): Promise<ShizukuServiceResult>;
 	trialDisconnectList(): Promise<DisconnectListResult>;
 	trialDisconnect(options: { mac: string }): Promise<DisconnectResult>;
 	trialWatchStart(): Promise<WatchResult>;

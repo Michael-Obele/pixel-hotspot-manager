@@ -1,7 +1,10 @@
 package com.michaelobele.kurubo
 
+import android.content.ComponentName
 import android.content.Context
+import android.content.ServiceConnection
 import android.content.pm.PackageManager
+import android.os.IBinder
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
@@ -42,9 +45,12 @@ import java.net.SocketAddress
 import java.net.SocketTimeoutException
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import org.json.JSONObject
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executor
 import java.util.concurrent.Executors
 import java.util.concurrent.ExecutorService
+import java.util.concurrent.TimeUnit
 
 /**
  * Throwaway spike harness (trials S2-S6 + M1b/M1c diagnostics). Ships nothing.
@@ -74,6 +80,22 @@ class SpikePlugin : Plugin() {
     private var tetheringExecutor: ExecutorService? = null
     private val tetheringHandler = Handler(Looper.getMainLooper())
     private val tetheringAutoUnregister = Runnable { unregisterTetheringInternal("auto_after_20s") }
+
+    private var shizukuService: ISpikeUserService? = null
+    private var shizukuBindRequested = false
+    private val shizukuBindLatch = CountDownLatch(1)
+    private val shizukuConnection = object : ServiceConnection {
+        override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
+            shizukuService = if (binder == null) null else ISpikeUserService.Stub.asInterface(binder)
+            Log.i(TAG, "Shizuku user service connected: $name binder=${binder != null}")
+            shizukuBindLatch.countDown()
+        }
+
+        override fun onServiceDisconnected(name: ComponentName?) {
+            Log.w(TAG, "Shizuku user service disconnected: $name")
+            shizukuService = null
+        }
+    }
 
     private fun wifiManager(): WifiManager? =
         context.getSystemService(Context.WIFI_SERVICE) as? WifiManager
@@ -1141,6 +1163,88 @@ class SpikePlugin : Plugin() {
             }
             call.resolve(result)
         }
+    }
+
+    // ---- M1e: Shizuku user-service bridge (lazy bind, cached proxy, never unbind) ----
+
+    private fun awaitShizukuService(): Pair<String?, ISpikeUserService?> {
+        try {
+            if (!Shizuku.pingBinder()) return "shizuku_not_running" to null
+            if (Shizuku.checkSelfPermission() != PackageManager.PERMISSION_GRANTED) {
+                Shizuku.requestPermission(0)
+                return "permission_requested" to null
+            }
+            shizukuService?.let { if (it.asBinder().pingBinder()) return null to it }
+            val args = Shizuku.UserServiceArgs(
+                ComponentName(context.packageName, SpikeUserService::class.java.name)
+            ).daemon(false).processNameSuffix("service").debuggable(true).version(1)
+            synchronized(this) {
+                if (!shizukuBindRequested) {
+                    shizukuBindRequested = true
+                    Shizuku.bindUserService(args, shizukuConnection)
+                }
+            }
+            val connected = shizukuBindLatch.await(10, TimeUnit.SECONDS)
+            val svc = shizukuService
+            return if (connected && svc != null) null to svc
+            else "refused: Shizuku user service bind timed out after 10s" to null
+        } catch (e: Exception) {
+            return "refused: " + exactError(e) to null
+        }
+    }
+
+    private fun shizukuOutcomeObject(outcome: String): JSObject =
+        if (outcome == "shizuku_not_running" || outcome == "permission_requested") {
+            JSObject().put("result", outcome)
+        } else {
+            JSObject().put("result", "refused").put("error", outcome)
+        }
+
+    private fun jsFromJson(json: String): JSObject {
+        val parsed = JSONObject(json)
+        val out = JSObject()
+        for (key in parsed.keys()) {
+            out.put(key, parsed.get(key))
+        }
+        return out
+    }
+
+    private fun callShizukuService(call: PluginCall, block: (ISpikeUserService) -> String) {
+        CoroutineScope(Dispatchers.IO).launch {
+            val (outcome, service) = awaitShizukuService()
+            if (service == null) {
+                call.resolve(shizukuOutcomeObject(outcome ?: "refused: unknown Shizuku state"))
+                return@launch
+            }
+            val result = try {
+                jsFromJson(block(service))
+            } catch (e: Exception) {
+                Log.w(TAG, "Shizuku service call refused: ${exactError(e)}")
+                JSObject().put("result", "refused").put("error", exactError(e))
+            }
+            call.resolve(result)
+        }
+    }
+
+    @PluginMethod
+    fun trialShizukuServiceArp(call: PluginCall) {
+        callShizukuService(call) { it.arpCat() }
+    }
+
+    @PluginMethod
+    fun trialShizukuSoftAp(call: PluginCall) {
+        callShizukuService(call) { it.softApCallbackTrial() }
+    }
+
+    @PluginMethod
+    fun trialShizukuMethodList(call: PluginCall) {
+        callShizukuService(call) { it.wifiMethodList() }
+    }
+
+    @PluginMethod
+    fun trialShizukuDisconnect(call: PluginCall) {
+        val mac = call.getString("mac") ?: ""
+        callShizukuService(call) { it.forceDisconnectTrial(mac) }
     }
 
     // ---- S5: disconnect reflection list + gated attempt ----
