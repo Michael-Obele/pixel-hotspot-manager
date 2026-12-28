@@ -1,0 +1,64 @@
+<script lang="ts">
+	import { Spike } from '#lib/spike.js';
+
+	// Throwaway spike harness (S2-S6). Plain HTML only; no Material components (S7 not run).
+	let output = $state('');
+	let mac = $state('');
+
+	function show(label: string, value: unknown) {
+		const text = value instanceof Error ? value.message : JSON.stringify(value, null, 2);
+		output = label + '\n' + text + '\n---\n' + output;
+	}
+
+	async function run(label: string, fn: () => Promise<unknown>) {
+		try {
+			show(label, await fn());
+		} catch (e) {
+			show(label, e instanceof Error ? { error: e.message } : { error: String(e) });
+		}
+	}
+
+	Spike.addListener('softApCallbackEvent', (event) => {
+		show('event softApCallbackEvent', event);
+	}).catch((e: unknown) => {
+		show('addListener softApCallbackEvent failed', {
+			error: e instanceof Error ? e.message : String(e)
+		});
+	});
+</script>
+
+<h1>Kurubo spike harness</h1>
+<p>Throwaway trials S2-S6. Disconnect needs an explicit MAC and stays disabled until the native debug flag is flipped.</p>
+
+<p>
+	<button onclick={() => run('trialSoftApCallback', () => Spike.trialSoftApCallback())}>
+		S2 register SoftApCallback
+	</button>
+	<button onclick={() => run('trialSoftApUnregister', () => Spike.trialSoftApUnregister())}>
+		S2 unregister SoftApCallback
+	</button>
+</p>
+<p>
+	<button onclick={() => run('trialArpRead', () => Spike.trialArpRead())}>S3 read ARP</button>
+	<button onclick={() => run('trialSweep', () => Spike.trialSweep())}>S4 sweep /24</button>
+</p>
+<p>
+	<button onclick={() => run('trialDisconnectList', () => Spike.trialDisconnectList())}>
+		S5 list disconnect methods
+	</button>
+</p>
+<p>
+	<label>
+		MAC
+		<input bind:value={mac} placeholder="aa:bb:cc:dd:ee:ff" />
+	</label>
+	<button onclick={() => run('trialDisconnect', () => Spike.trialDisconnect({ mac }))}>
+		S5 try disconnect (debug-gated)
+	</button>
+</p>
+<p>
+	<button onclick={() => run('trialWatchStart', () => Spike.trialWatchStart())}>S6 start watch</button>
+	<button onclick={() => run('trialWatchStop', () => Spike.trialWatchStop())}>S6 stop watch</button>
+</p>
+
+<pre>{output}</pre>

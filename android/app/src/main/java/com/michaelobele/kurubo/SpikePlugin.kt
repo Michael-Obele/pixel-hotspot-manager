@@ -1,0 +1,507 @@
+package com.michaelobele.kurubo
+
+import android.content.Context
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
+import android.net.wifi.WifiManager
+import android.os.Handler
+import android.os.Looper
+import android.util.Log
+import com.getcapacitor.JSArray
+import com.getcapacitor.JSObject
+import com.getcapacitor.Plugin
+import com.getcapacitor.PluginCall
+import com.getcapacitor.PluginMethod
+import com.getcapacitor.annotation.CapacitorPlugin
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
+import java.io.File
+import java.lang.reflect.InvocationHandler
+import java.lang.reflect.InvocationTargetException
+import java.lang.reflect.Method
+import java.lang.reflect.Proxy
+import java.net.Inet4Address
+import java.net.InetAddress
+import java.util.concurrent.Executor
+import java.util.concurrent.Executors
+import java.util.concurrent.ExecutorService
+
+/**
+ * Throwaway spike harness (trials S2-S6). Ships nothing. Read/reflection-list
+ * only, plus the S5 disconnect attempt behind DEBUG_TRIALS (default OFF).
+ * No tethering APIs, no hotspot/Wi-Fi toggles, no root, no shell commands.
+ */
+@CapacitorPlugin(name = "Spike")
+class SpikePlugin : Plugin() {
+
+    companion object {
+        private const val TAG = "KuruboSpike"
+        // S5 stays disarmed until the controller flips this for the trial.
+        const val DEBUG_TRIALS = false
+        private val MAC_REGEX = Regex("^([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}$")
+    }
+
+    private var softApCallbackProxy: Any? = null
+    private var softApCallbackInterface: Class<*>? = null
+    private var softApExecutor: ExecutorService? = null
+    private val softApHandler = Handler(Looper.getMainLooper())
+    private val softApAutoUnregister = Runnable { unregisterSoftApInternal("auto_after_20s") }
+
+    private fun wifiManager(): WifiManager? =
+        context.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+
+    private fun methodsNamed(cls: Class<*>, name: String): List<Method> =
+        (cls.methods.asList() + cls.declaredMethods.asList())
+            .distinctBy { it.toGenericString() }
+            .filter { it.name == name }
+
+    private fun signatureOf(m: Method): String =
+        m.name + "(" + m.parameterTypes.joinToString(", ") { it.name } + ")" +
+            " @ " + m.declaringClass.name
+
+    private fun exactError(e: Throwable): String {
+        val cause = if (e is InvocationTargetException) e.targetException ?: e else e
+        return cause.javaClass.name + ": " + (cause.message ?: "(no message)")
+    }
+
+    // ---- S2: registerSoftApCallback by reflection only ----
+
+    @PluginMethod
+    fun trialSoftApCallback(call: PluginCall) {
+        val ifaceNames = listOf(
+            "android.net.wifi.WifiManager\$SoftApCallback",
+            "android.net.wifi.SoftApCallback"
+        )
+        val iface = ifaceNames.firstNotNullOfOrNull { n ->
+            runCatching { Class.forName(n) }.getOrNull()
+        }
+        if (iface == null) {
+            val msg = "SoftApCallback interface class not found; tried: " + ifaceNames.joinToString(", ")
+            Log.w(TAG, "trialSoftApCallback refused: $msg")
+            call.resolve(JSObject().put("result", "refused").put("error", msg).put("methodTried", "none"))
+            return
+        }
+        val wm = wifiManager()
+        if (wm == null) {
+            val msg = "WifiManager service unavailable"
+            Log.w(TAG, "trialSoftApCallback refused: $msg")
+            call.resolve(JSObject().put("result", "refused").put("error", msg).put("methodTried", "none"))
+            return
+        }
+        val candidates = methodsNamed(wm.javaClass, "registerSoftApCallback")
+            .filter { m -> m.parameterTypes.any { it == iface || it.isAssignableFrom(iface) } }
+        val method = candidates.firstOrNull()
+        if (method == null) {
+            val all = methodsNamed(wm.javaClass, "registerSoftApCallback")
+            val msg = "no registerSoftApCallback method accepting " + iface.name +
+                "; declared/public registerSoftApCallback signatures: " +
+                all.joinToString(" | ") { signatureOf(it) }.ifEmpty { "(none)" }
+            Log.w(TAG, "trialSoftApCallback refused: $msg")
+            call.resolve(JSObject().put("result", "refused").put("error", msg).put("methodTried", "none"))
+            return
+        }
+        try {
+            unregisterSoftApInternal("before_re_register")
+            val executor = Executors.newSingleThreadExecutor()
+            val handler = object : InvocationHandler {
+                override fun invoke(proxy: Any, m: Method, args: Array<out Any?>?): Any? {
+                    val detail = m.name + "(" +
+                        (args?.joinToString(", ") { a ->
+                            when (a) {
+                                null -> "null"
+                                is List<*> -> a.joinToString(prefix = "[", postfix = "]") { it.toString() }
+                                else -> a.toString()
+                            }
+                        } ?: "") + ")"
+                    Log.i(TAG, "SoftApCallback event: $detail")
+                    try {
+                        notifyListeners(
+                            "softApCallbackEvent",
+                            JSObject().put("method", m.name).put("detail", detail)
+                                .put("at", System.currentTimeMillis())
+                        )
+                    } catch (e: Exception) {
+                        Log.w(TAG, "notifyListeners failed: ${exactError(e)}")
+                    }
+                    return when (m.returnType) {
+                        java.lang.Boolean.TYPE -> false
+                        java.lang.Integer.TYPE -> 0
+                        java.lang.Long.TYPE -> 0L
+                        else -> null
+                    }
+                }
+            }
+            val proxy = Proxy.newProxyInstance(iface.classLoader, arrayOf(iface), handler)
+            val args = arrayOfNulls<Any>(method.parameterCount)
+            var unsupported: String? = null
+            for ((i, pt) in method.parameterTypes.withIndex()) {
+                args[i] = when {
+                    pt == iface || pt.isAssignableFrom(iface) -> proxy
+                    Executor::class.java.isAssignableFrom(pt) -> executor
+                    pt == Handler::class.java -> softApHandler
+                    else -> { unsupported = pt.name; null }
+                }
+            }
+            if (unsupported != null) {
+                executor.shutdown()
+                val msg = "unsupported parameter type $unsupported in ${signatureOf(method)}"
+                Log.w(TAG, "trialSoftApCallback refused: $msg")
+                call.resolve(JSObject().put("result", "refused").put("error", msg)
+                    .put("methodTried", signatureOf(method)).put("interfaceClass", iface.name))
+                return
+            }
+            method.isAccessible = true
+            method.invoke(wm, *args)
+            softApCallbackProxy = proxy
+            softApCallbackInterface = iface
+            softApExecutor = executor
+            softApHandler.removeCallbacks(softApAutoUnregister)
+            softApHandler.postDelayed(softApAutoUnregister, 20_000L)
+            Log.i(TAG, "trialSoftApCallback registered via ${signatureOf(method)}")
+            call.resolve(JSObject().put("result", "registered")
+                .put("methodTried", signatureOf(method)).put("interfaceClass", iface.name)
+                .put("detail", "Auto-unregisters after 20s or on trialSoftApUnregister; events go to logcat tag KuruboSpike and softApCallbackEvent listeners."))
+        } catch (e: Exception) {
+            val msg = exactError(e)
+            Log.w(TAG, "trialSoftApCallback refused: $msg via ${signatureOf(method)}")
+            call.resolve(JSObject().put("result", "refused").put("error", msg)
+                .put("methodTried", signatureOf(method)).put("interfaceClass", iface.name))
+        }
+    }
+
+    @PluginMethod
+    fun trialSoftApUnregister(call: PluginCall) {
+        val result = unregisterSoftApInternal("explicit_trialSoftApUnregister")
+        call.resolve(result)
+    }
+
+    private fun unregisterSoftApInternal(reason: String): JSObject {
+        softApHandler.removeCallbacks(softApAutoUnregister)
+        val proxy = softApCallbackProxy
+        val executor = softApExecutor
+        if (proxy == null) {
+            softApExecutor = null
+            return JSObject().put("result", "not_registered").put("detail", "reason=$reason")
+        }
+        val wm = wifiManager()
+        var outcome = "attempted"
+        var errorText: String? = null
+        if (wm == null) {
+            errorText = "WifiManager service unavailable"
+        } else {
+            val cands = methodsNamed(wm.javaClass, "unregisterSoftApCallback")
+                .filter { m -> m.parameterTypes.any { p ->
+                    p == softApCallbackInterface || (softApCallbackInterface != null && p.isAssignableFrom(softApCallbackInterface!!))
+                } }
+            val m = cands.firstOrNull()
+            if (m == null) {
+                errorText = "no unregisterSoftApCallback method accepting the callback"
+            } else {
+                try {
+                    m.isAccessible = true
+                    val a = m.parameterTypes.map { p ->
+                        if (softApCallbackInterface != null && p.isAssignableFrom(softApCallbackInterface!!)) proxy else null
+                    }.toTypedArray()
+                    m.invoke(wm, *a)
+                    outcome = "unregistered via " + signatureOf(m)
+                } catch (e: Exception) {
+                    errorText = exactError(e)
+                }
+            }
+        }
+        softApCallbackProxy = null
+        softApCallbackInterface = null
+        softApExecutor = null
+        executor?.shutdown()
+        Log.i(TAG, "trialSoftApUnregister ($reason): $outcome error=$errorText")
+        val out = JSObject().put("result", if (errorText == null) outcome else "refused")
+            .put("detail", "reason=$reason")
+        if (errorText != null) out.put("error", errorText)
+        return out
+    }
+
+    // ---- S3: /proc/net/arp read ----
+
+    private data class ArpEntry(val ip: String, val mac: String, val iface: String)
+
+    private fun readArpEntries(): List<ArpEntry> {
+        val text = File("/proc/net/arp").readText()
+        return text.lineSequence().drop(1).filter { it.isNotBlank() }.mapNotNull { line ->
+            val t = line.trim().split(Regex("\\s+"))
+            if (t.size >= 6) ArpEntry(t[0], t[3].lowercase(), t[5]) else null
+        }.toList()
+    }
+
+    private fun arpEntriesJson(entries: List<ArpEntry>): JSArray {
+        val arr = JSArray()
+        for (e in entries) {
+            arr.put(JSObject().put("ip", e.ip).put("mac", e.mac).put("interface", e.iface))
+        }
+        return arr
+    }
+
+    @PluginMethod
+    fun trialArpRead(call: PluginCall) {
+        try {
+            val entries = readArpEntries()
+            Log.i(TAG, "trialArpRead: ${entries.size} entries $entries")
+            call.resolve(JSObject().put("result", "ok").put("count", entries.size)
+                .put("entries", arpEntriesJson(entries)))
+        } catch (e: Exception) {
+            val msg = exactError(e)
+            Log.w(TAG, "trialArpRead refused: $msg")
+            call.resolve(JSObject().put("result", "refused").put("error", msg)
+                .put("count", 0).put("entries", JSArray()))
+        }
+    }
+
+    // ---- S4: /24 ping sweep ----
+
+    private data class OwnAddress(val ip: String, val source: String, val candidates: List<String>)
+
+    private fun deriveOwnApAddress(): OwnAddress? {
+        val candidates = mutableListOf<String>()
+        var best: Pair<String, Int>? = null
+        var bestSource: String? = null
+        try {
+            val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            if (cm != null) {
+                for (network in cm.allNetworks) {
+                    val lp = cm.getLinkProperties(network) ?: continue
+                    val caps = cm.getNetworkCapabilities(network)
+                    val iface = runCatching { lp.interfaceName }.getOrNull() ?: "?"
+                    val ip = lp.linkAddresses.mapNotNull { la ->
+                        (la.address as? Inet4Address)?.takeIf { !it.isLoopbackAddress() }?.hostAddress
+                    }.firstOrNull() ?: continue
+                    var score = 0
+                    val low = iface.lowercase()
+                    if (low.contains("swlan")) score += 100
+                    if (low.contains("ap")) score += 50
+                    if (low.contains("wlan")) score += 20
+                    if (caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true) score += 30
+                    if (caps?.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) == true) score -= 100
+                    candidates.add("$ip on $iface (score=$score, source=linkProperties)")
+                    Log.i(TAG, "LinkProperties candidate: $ip on $iface score=$score")
+                    if (best == null || score > best!!.second) {
+                        best = ip to score; bestSource = "linkProperties:$iface"
+                    }
+                }
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "LinkProperties derivation failed: ${exactError(e)}")
+        }
+        if (best != null) return OwnAddress(best!!.first, bestSource ?: "linkProperties", candidates)
+        // Second: DHCP gateway reading, by reflection (public surface varies by SDK).
+        try {
+            val wm = wifiManager()
+            val dhcpGetter = wm?.javaClass?.methods?.firstOrNull { it.name == "getDhcpInfo" }
+            val dhcp = dhcpGetter?.invoke(wm)
+            val gatewayField = dhcp?.javaClass?.getDeclaredField("gateway")
+            if (gatewayField != null) {
+                gatewayField.isAccessible = true
+                val v = gatewayField.getInt(dhcp)
+                val ip = "${v and 0xff}.${(v shr 8) and 0xff}.${(v shr 16) and 0xff}.${(v shr 24) and 0xff}"
+                candidates.add("$ip (source=dhcpGateway)")
+                return OwnAddress(ip, "dhcpGateway", candidates)
+            }
+            candidates.add("dhcp gateway not readable (no getDhcpInfo/gateway)")
+        } catch (e: Exception) {
+            candidates.add("dhcp gateway read failed: ${exactError(e)}")
+            Log.w(TAG, "DHCP gateway derivation failed: ${exactError(e)}")
+        }
+        return null
+    }
+
+    @PluginMethod
+    fun trialSweep(call: PluginCall) {
+        CoroutineScope(Dispatchers.IO).launch {
+            val started = System.currentTimeMillis()
+            val own = deriveOwnApAddress()
+            if (own == null) {
+                Log.w(TAG, "trialSweep: subnet_unknown")
+                call.resolve(JSObject().put("result", "refused").put("error", "subnet_unknown: no SoftAP address from LinkProperties or DHCP gateway")
+                    .put("responders", JSArray()))
+                return@launch
+            }
+            val prefix = own.ip.substringBeforeLast(".")
+            val ownHost = own.ip.substringAfterLast(".").toIntOrNull()
+            val jobs = (1..254).filter { it != ownHost }.map { host ->
+                async {
+                    val ip = "$prefix.$host"
+                    val ok = try {
+                        withTimeoutOrNull(300L) { InetAddress.getByName(ip).isReachable(300) } ?: false
+                    } catch (e: Exception) { false }
+                    if (ok) ip else null
+                }
+            }
+            val responders = jobs.awaitAll().filterNotNull().sorted()
+            val duration = System.currentTimeMillis() - started
+            val arpByIp = try { readArpEntries().associateBy { it.ip } } catch (e: Exception) {
+                Log.w(TAG, "trialSweep ARP readback failed: ${exactError(e)}"); emptyMap()
+            }
+            val arr = JSArray()
+            for (ip in responders) {
+                val a = arpByIp[ip]
+                arr.put(JSObject().put("ip", ip)
+                    .put("mac", a?.mac ?: "unknown")
+                    .put("interface", a?.iface ?: "unknown"))
+            }
+            Log.i(TAG, "trialSweep: own=${own.ip} source=${own.source} responders=$responders in ${duration}ms")
+            call.resolve(JSObject().put("result", "ok")
+                .put("ownApAddress", own.ip).put("subnet", "$prefix.0/24").put("source", own.source)
+                .put("candidates", JSArray(own.candidates))
+                .put("sweepDurationMs", duration)
+                .put("responders", arr))
+        }
+    }
+
+    // ---- S5: disconnect reflection list + gated attempt ----
+
+    private fun disconnectCandidates(): List<Method> {
+        val wmClass = WifiManager::class.java
+        return (wmClass.methods.asList() + wmClass.declaredMethods.asList())
+            .distinctBy { it.toGenericString() }
+            .filter { m ->
+                val n = m.name.lowercase()
+                n.contains("disconnect") || n.contains("force") || n.contains("removeclient")
+            }
+            .sortedBy { it.toGenericString() }
+    }
+
+    @PluginMethod
+    fun trialDisconnectList(call: PluginCall) {
+        try {
+            val methods = disconnectCandidates()
+            val arr = JSArray()
+            for (m in methods) {
+                arr.put(JSObject().put("name", m.name)
+                    .put("parameters", JSArray(m.parameterTypes.map { it.name }))
+                    .put("declaringClass", m.declaringClass.name)
+                    .put("signature", signatureOf(m)))
+            }
+            Log.i(TAG, "trialDisconnectList: ${methods.size} methods (list only, nothing invoked)")
+            call.resolve(JSObject().put("result", "ok").put("count", methods.size).put("methods", arr))
+        } catch (e: Exception) {
+            val msg = exactError(e)
+            Log.w(TAG, "trialDisconnectList failed: $msg")
+            call.resolve(JSObject().put("result", "refused").put("error", msg)
+                .put("count", 0).put("methods", JSArray()))
+        }
+    }
+
+    private fun macBytes(mac: String): ByteArray =
+        mac.split(":").map { it.toInt(16).toByte() }.toByteArray()
+
+    private fun buildMacArg(param: Class<*>, mac: String): Any? {
+        return when {
+            param == String::class.java -> mac
+            param == ByteArray::class.java -> macBytes(mac)
+            param.name == "android.net.MacAddress" -> {
+                val fromString = runCatching { param.getMethod("fromString", String::class.java) }.getOrNull()
+                if (fromString != null) runCatching { fromString.invoke(null, mac) }.getOrNull()
+                else runCatching {
+                    param.getMethod("fromBytes", ByteArray::class.java).invoke(null, macBytes(mac))
+                }.getOrNull()
+            }
+            param == java.lang.Integer.TYPE || param == Integer::class.java -> 0
+            param == java.lang.Boolean.TYPE || param == java.lang.Boolean::class.java -> false
+            param == java.lang.Long.TYPE || param == java.lang.Long::class.java -> 0L
+            else -> null // e.g. WifiClient objects: cannot be built from a MAC alone; skip.
+        }
+    }
+
+    @PluginMethod
+    fun trialDisconnect(call: PluginCall) {
+        val mac = call.getString("mac")?.trim()?.lowercase()
+        if (!DEBUG_TRIALS) {
+            Log.i(TAG, "trialDisconnect blocked: debug_disabled (mac supplied: ${mac != null})")
+            call.resolve(JSObject().put("result", "debug_disabled")
+                .put("detail", "DEBUG_TRIALS is false in this build; controller flips it for S5.")
+                .put("macProvided", mac != null))
+            return
+        }
+        if (mac.isNullOrBlank() || !MAC_REGEX.matches(mac)) {
+            call.resolve(JSObject().put("result", "refused")
+                .put("error", "mac_required_valid: pass an explicit colon MAC for this call, no default exists"))
+            return
+        }
+        val wm = wifiManager()
+        if (wm == null) {
+            call.resolve(JSObject().put("result", "refused").put("error", "WifiManager service unavailable").put("mac", mac))
+            return
+        }
+        val attempts = JSArray()
+        var invokedMethod: String? = null
+        for (m in disconnectCandidates()) {
+            if (m.parameterCount == 0 || m.parameterCount > 2) {
+                attempts.put(JSObject().put("method", signatureOf(m)).put("outcome", "skipped_no_mac_sized_signature"))
+                continue
+            }
+            val args = arrayOfNulls<Any>(m.parameterCount)
+            var fits = true
+            var macUsed = false
+            for ((i, pt) in m.parameterTypes.withIndex()) {
+                val built = buildMacArg(pt, mac)
+                if (built == null) { fits = false; break }
+                if (pt == String::class.java || pt.name == "android.net.MacAddress" || pt == ByteArray::class.java) macUsed = true
+                args[i] = built
+            }
+            if (!fits || !macUsed) {
+                attempts.put(JSObject().put("method", signatureOf(m)).put("outcome", "skipped_signature_does_not_fit_mac"))
+                continue
+            }
+            try {
+                m.isAccessible = true
+                val r = m.invoke(wm, *args)
+                val outcome = "invoked_return=" + (r?.toString() ?: "void/null")
+                attempts.put(JSObject().put("method", signatureOf(m)).put("outcome", outcome))
+                Log.i(TAG, "trialDisconnect invoked ${signatureOf(m)} for $mac -> $outcome")
+                invokedMethod = signatureOf(m)
+                break
+            } catch (e: Exception) {
+                val outcome = "refused: " + exactError(e)
+                attempts.put(JSObject().put("method", signatureOf(m)).put("outcome", outcome))
+                Log.w(TAG, "trialDisconnect ${signatureOf(m)} refused: $outcome")
+            }
+        }
+        call.resolve(JSObject()
+            .put("result", if (invokedMethod != null) "invoked" else "refused")
+            .put("mac", mac)
+            .put("methodTried", invokedMethod ?: "none_invoked")
+            .put("attempts", attempts))
+    }
+
+    // ---- S6: watch foreground service ----
+
+    @PluginMethod
+    fun trialWatchStart(call: PluginCall) {
+        try {
+            val intent = android.content.Intent(context, SpikeWatchService::class.java)
+            context.startForegroundService(intent)
+            Log.i(TAG, "trialWatchStart: service start requested")
+            call.resolve(JSObject().put("result", "started"))
+        } catch (e: Exception) {
+            val msg = exactError(e)
+            Log.w(TAG, "trialWatchStart refused: $msg")
+            call.resolve(JSObject().put("result", "refused").put("error", msg))
+        }
+    }
+
+    @PluginMethod
+    fun trialWatchStop(call: PluginCall) {
+        try {
+            val intent = android.content.Intent(context, SpikeWatchService::class.java)
+            val delivered = context.stopService(intent)
+            Log.i(TAG, "trialWatchStop: stopService delivered=$delivered")
+            call.resolve(JSObject().put("result", "stopped").put("serviceIntentDelivered", delivered))
+        } catch (e: Exception) {
+            val msg = exactError(e)
+            Log.w(TAG, "trialWatchStop refused: $msg")
+            call.resolve(JSObject().put("result", "refused").put("error", msg))
+        }
+    }
+}
