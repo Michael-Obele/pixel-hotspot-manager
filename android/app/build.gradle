@@ -6,6 +6,11 @@ def pkgJson = new groovy.json.JsonSlurper().parse(file("../../package.json"))
 def pkgVersion = (pkgJson.version ?: "1.0.0").toString()
 def versionParts = pkgVersion.tokenize('.').collect { it.toInteger() }
 while (versionParts.size() < 3) versionParts << 0
+if (versionParts[0] < 0 || versionParts[1] > 99 || versionParts[2] > 99) {
+    throw new GradleException(
+        "Invalid version '${pkgVersion}': major must be >= 0 and minor/patch must be <= 99 " +
+        "so versionCode (major*10000 + minor*100 + patch) cannot collide")
+}
 def pkgVersionCode = versionParts[0] * 10000 + versionParts[1] * 100 + versionParts[2]
 
 def androidxAppCompatVersion = rootProject.ext.androidxAppCompatVersion

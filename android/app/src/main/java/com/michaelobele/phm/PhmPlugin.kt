@@ -709,6 +709,11 @@ class PhmPlugin : Plugin() {
                         } else if (callbackLive) {
                             hotspotState = "on"
                         }
+                        // Same numeric AP-state mapping as getHotspotState:
+                        // a persisted SSID must not read "on" while the AP is off.
+                        val apState = (snapshot.opt("stateChanged") as? JSONObject)?.optInt("state", -1) ?: -1
+                        if (apState == 10) hotspotState = "off"
+                        else if (apState == 12) hotspotState = "on"
                         val arpJson = JSONObject(service.arpCat())
                         arpReadable = arpJson.optString("result") == "ok"
                     } catch (e: Exception) {
