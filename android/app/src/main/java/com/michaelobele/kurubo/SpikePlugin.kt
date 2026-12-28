@@ -1,6 +1,7 @@
 package com.michaelobele.kurubo
 
 import android.content.Context
+import android.content.pm.PackageManager
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.net.wifi.WifiManager
@@ -17,6 +18,7 @@ import com.getcapacitor.Plugin
 import com.getcapacitor.PluginCall
 import com.getcapacitor.PluginMethod
 import com.getcapacitor.annotation.CapacitorPlugin
+import rikka.shizuku.Shizuku
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -44,9 +46,10 @@ import java.util.concurrent.Executors
 import java.util.concurrent.ExecutorService
 
 /**
- * Throwaway spike harness (trials S2-S6). Ships nothing. Read/reflection-list
- * only, plus the S5 disconnect attempt behind DEBUG_TRIALS (default OFF).
- * No tethering APIs, no hotspot/Wi-Fi toggles, no root, no shell commands.
+ * Throwaway spike harness (trials S2-S6 + M1b/M1c diagnostics). Ships nothing.
+ * Read/reflection-list only, plus the S5 disconnect attempt behind DEBUG_TRIALS
+ * (default OFF), tethering callback registration only (never start/stop), and the
+ * single Shizuku-mediated `cat /proc/net/arp`. No hotspot/Wi-Fi toggles, no root.
  */
 @CapacitorPlugin(name = "Spike")
 class SpikePlugin : Plugin() {
@@ -63,6 +66,13 @@ class SpikePlugin : Plugin() {
     private var softApExecutor: ExecutorService? = null
     private val softApHandler = Handler(Looper.getMainLooper())
     private val softApAutoUnregister = Runnable { unregisterSoftApInternal("auto_after_20s") }
+
+    private var tetheringManagerInstance: Any? = null
+    private var tetheringCallbackProxy: Any? = null
+    private var tetheringCallbackInterface: Class<*>? = null
+    private var tetheringExecutor: ExecutorService? = null
+    private val tetheringHandler = Handler(Looper.getMainLooper())
+    private val tetheringAutoUnregister = Runnable { unregisterTetheringInternal("auto_after_20s") }
 
     private fun wifiManager(): WifiManager? =
         context.getSystemService(Context.WIFI_SERVICE) as? WifiManager
@@ -652,6 +662,274 @@ class SpikePlugin : Plugin() {
             fd = null
         }
         call.resolve(result)
+    }
+
+    // ---- M1c diagnostics: connect-one, tethering callback, Shizuku ARP ----
+
+    private fun isIpv4Literal(ip: String): Boolean {
+        val parts = ip.split(".")
+        if (parts.size != 4) return false
+        return parts.all { p -> p.length in 1..3 && p.all { it.isDigit() } && p.toInt() in 0..255 }
+    }
+
+    @PluginMethod
+    fun trialConnectOne(call: PluginCall) {
+        val ip = call.getString("ip")?.trim()
+        val port = call.getInt("port")
+        fun invalid(reason: String): JSObject =
+            JSObject().put("ip", ip ?: "").put("port", port ?: 0)
+                .put("state", "invalid_argument").put("error", reason)
+        if (ip.isNullOrEmpty()) {
+            call.resolve(invalid("missing ip: an explicit IPv4 literal argument is required, no default exists"))
+            return
+        }
+        if (!isIpv4Literal(ip)) {
+            call.resolve(invalid("ip is not an IPv4 literal: $ip"))
+            return
+        }
+        if (port == null) {
+            call.resolve(invalid("missing port: an explicit port argument is required, no default exists"))
+            return
+        }
+        if (port !in 1..65535) {
+            call.resolve(invalid("port out of range 1..65535: $port"))
+            return
+        }
+        CoroutineScope(Dispatchers.IO).launch {
+            val result = try {
+                Socket().use { s ->
+                    s.connect(InetSocketAddress(ip, port), 1500)
+                    JSObject().put("ip", ip).put("port", port).put("state", "connected").put("error", "")
+                }
+            } catch (e: ConnectException) {
+                val text = (e.message ?: "") + " " + (e.cause?.message ?: "")
+                val state = if (text.contains("refused", ignoreCase = true)) "refused" else e.javaClass.simpleName
+                Log.w(TAG, "trialConnectOne $ip:$port -> $state: ${exactError(e)}")
+                JSObject().put("ip", ip).put("port", port).put("state", state).put("error", exactError(e))
+            } catch (e: Exception) {
+                Log.w(TAG, "trialConnectOne $ip:$port -> ${e.javaClass.simpleName}: ${exactError(e)}")
+                JSObject().put("ip", ip).put("port", port)
+                    .put("state", e.javaClass.simpleName).put("error", exactError(e))
+            }
+            call.resolve(result)
+        }
+    }
+
+    private fun locateTetheringManager(): Any? {
+        // TETHERING_SERVICE string first, then the TetheringManager class.
+        val byName = runCatching { context.getSystemService("tethering") }.getOrNull()
+        if (byName != null) return byName
+        val cls = runCatching { Class.forName("android.net.TetheringManager") }.getOrNull() ?: return null
+        return runCatching { context.getSystemService(cls) }.getOrNull()
+    }
+
+    @PluginMethod
+    fun trialTetheringCallback(call: PluginCall) {
+        val ifaceName = "android.net.TetheringManager\$TetheringEventCallback"
+        val signaturesTried = mutableListOf<String>()
+        val iface = runCatching { Class.forName(ifaceName) }.getOrNull()
+        if (iface == null) {
+            val msg = "TetheringEventCallback interface class not found: $ifaceName"
+            Log.w(TAG, "trialTetheringCallback refused: $msg")
+            call.resolve(JSObject().put("result", "refused").put("error", msg)
+                .put("signaturesTried", JSArray(signaturesTried)).put("methodTried", "none"))
+            return
+        }
+        val manager = locateTetheringManager()
+        if (manager == null) {
+            val msg = "TetheringManager service unavailable (getSystemService \"tethering\" / TetheringManager class)"
+            Log.w(TAG, "trialTetheringCallback refused: $msg")
+            call.resolve(JSObject().put("result", "refused").put("error", msg)
+                .put("signaturesTried", JSArray(signaturesTried)).put("methodTried", "none")
+                .put("interfaceClass", iface.name))
+            return
+        }
+        val named = methodsNamed(manager.javaClass, "registerTetheringEventCallback")
+        signaturesTried.addAll(named.map { signatureOf(it) })
+        val method = named.firstOrNull { m ->
+            m.parameterTypes.any { it == iface || it.isAssignableFrom(iface) }
+        }
+        if (method == null) {
+            val msg = "no registerTetheringEventCallback method accepting " + iface.name +
+                "; signatures found: " + signaturesTried.joinToString(" | ").ifEmpty { "(none)" }
+            Log.w(TAG, "trialTetheringCallback refused: $msg")
+            call.resolve(JSObject().put("result", "refused").put("error", msg)
+                .put("signaturesTried", JSArray(signaturesTried)).put("methodTried", "none")
+                .put("interfaceClass", iface.name))
+            return
+        }
+        var executor: ExecutorService? = null
+        try {
+            unregisterTetheringInternal("before_re_register")
+            val newExecutor = Executors.newSingleThreadExecutor()
+            executor = newExecutor
+            val handler = object : InvocationHandler {
+                override fun invoke(proxy: Any, m: Method, args: Array<out Any?>?): Any? {
+                    val detail = m.name + "(" +
+                        (args?.joinToString(", ") { a ->
+                            when (a) {
+                                null -> "null"
+                                is List<*> -> a.joinToString(prefix = "[", postfix = "]") { it.toString() }
+                                else -> a.toString()
+                            }
+                        } ?: "") + ")"
+                    Log.i(TAG, "TetheringEventCallback event: $detail")
+                    try {
+                        notifyListeners(
+                            "tetheringEvent",
+                            JSObject().put("method", m.name).put("detail", detail)
+                                .put("at", System.currentTimeMillis())
+                        )
+                    } catch (e: Exception) {
+                        Log.w(TAG, "notifyListeners tetheringEvent failed: ${exactError(e)}")
+                    }
+                    return when (m.returnType) {
+                        java.lang.Boolean.TYPE -> false
+                        java.lang.Integer.TYPE -> 0
+                        java.lang.Long.TYPE -> 0L
+                        else -> null
+                    }
+                }
+            }
+            val proxy = Proxy.newProxyInstance(iface.classLoader, arrayOf(iface), handler)
+            val args = arrayOfNulls<Any>(method.parameterCount)
+            var unsupported: String? = null
+            for ((i, pt) in method.parameterTypes.withIndex()) {
+                args[i] = when {
+                    pt == iface || pt.isAssignableFrom(iface) -> proxy
+                    Executor::class.java.isAssignableFrom(pt) -> newExecutor
+                    pt == Handler::class.java -> tetheringHandler
+                    else -> { unsupported = pt.name; null }
+                }
+            }
+            if (unsupported != null) {
+                newExecutor.shutdown()
+                executor = null
+                val msg = "unsupported parameter type $unsupported in ${signatureOf(method)}"
+                Log.w(TAG, "trialTetheringCallback refused: $msg")
+                call.resolve(JSObject().put("result", "refused").put("error", msg)
+                    .put("signaturesTried", JSArray(signaturesTried))
+                    .put("methodTried", signatureOf(method)).put("interfaceClass", iface.name))
+                return
+            }
+            method.isAccessible = true
+            method.invoke(manager, *args)
+            tetheringManagerInstance = manager
+            tetheringCallbackProxy = proxy
+            tetheringCallbackInterface = iface
+            tetheringExecutor = newExecutor
+            tetheringHandler.removeCallbacks(tetheringAutoUnregister)
+            tetheringHandler.postDelayed(tetheringAutoUnregister, 20_000L)
+            Log.i(TAG, "trialTetheringCallback registered via ${signatureOf(method)}")
+            call.resolve(JSObject().put("result", "registered")
+                .put("signaturesTried", JSArray(signaturesTried))
+                .put("methodTried", signatureOf(method)).put("interfaceClass", iface.name)
+                .put("detail", "Auto-unregisters after 20s or on trialTetheringUnregister; events go to logcat tag KuruboSpike and tetheringEvent listeners."))
+        } catch (e: Exception) {
+            if (executor != null && tetheringExecutor !== executor) {
+                executor?.shutdown()
+                executor = null
+            }
+            val msg = exactError(e)
+            Log.w(TAG, "trialTetheringCallback refused: $msg via ${signatureOf(method)}")
+            call.resolve(JSObject().put("result", "refused").put("error", msg)
+                .put("signaturesTried", JSArray(signaturesTried))
+                .put("methodTried", signatureOf(method)).put("interfaceClass", iface.name))
+        }
+    }
+
+    @PluginMethod
+    fun trialTetheringUnregister(call: PluginCall) {
+        call.resolve(unregisterTetheringInternal("explicit_trialTetheringUnregister"))
+    }
+
+    private fun unregisterTetheringInternal(reason: String): JSObject {
+        tetheringHandler.removeCallbacks(tetheringAutoUnregister)
+        val proxy = tetheringCallbackProxy
+        val manager = tetheringManagerInstance
+        val executor = tetheringExecutor
+        if (proxy == null || manager == null) {
+            tetheringExecutor = null
+            tetheringManagerInstance = null
+            return JSObject().put("result", "not_registered").put("detail", "reason=$reason")
+        }
+        var outcome = "attempted"
+        var errorText: String? = null
+        val iface = tetheringCallbackInterface
+        val cands = methodsNamed(manager.javaClass, "unregisterTetheringEventCallback")
+            .filter { m -> m.parameterTypes.any { p ->
+                p == iface || (iface != null && p.isAssignableFrom(iface))
+            } }
+        val m = cands.firstOrNull()
+        if (m == null) {
+            errorText = "no unregisterTetheringEventCallback method accepting the callback"
+        } else {
+            try {
+                m.isAccessible = true
+                val a = m.parameterTypes.map { p ->
+                    if (iface != null && p.isAssignableFrom(iface)) proxy else null
+                }.toTypedArray()
+                m.invoke(manager, *a)
+                outcome = "unregistered via " + signatureOf(m)
+            } catch (e: Exception) {
+                errorText = exactError(e)
+            }
+        }
+        tetheringCallbackProxy = null
+        tetheringCallbackInterface = null
+        tetheringManagerInstance = null
+        tetheringExecutor = null
+        executor?.shutdown()
+        Log.i(TAG, "trialTetheringUnregister ($reason): $outcome error=$errorText")
+        val out = JSObject().put("result", if (errorText == null) outcome else "refused")
+            .put("detail", "reason=$reason")
+        if (errorText != null) out.put("error", errorText)
+        return out
+    }
+
+    @PluginMethod
+    fun trialShizukuArp(call: PluginCall) {
+        CoroutineScope(Dispatchers.IO).launch {
+            val result: JSObject = try {
+                if (!Shizuku.pingBinder()) {
+                    JSObject().put("result", "shizuku_not_running")
+                } else if (Shizuku.checkSelfPermission() != PackageManager.PERMISSION_GRANTED) {
+                    Shizuku.requestPermission(0)
+                    JSObject().put("result", "permission_requested")
+                } else {
+                    // Shizuku 13.1.5 declares newProcess private; invoke it by reflection
+                    // on our own classpath (no hidden-API surface involved).
+                    val newProcess = Shizuku::class.java.getDeclaredMethod(
+                        "newProcess",
+                        Array<String>::class.java,
+                        Array<String>::class.java,
+                        String::class.java
+                    )
+                    newProcess.isAccessible = true
+                    @Suppress("UNCHECKED_CAST")
+                    val process = newProcess.invoke(
+                        null, arrayOf("cat", "/proc/net/arp"), null, null
+                    ) as Process
+                    val output = withTimeoutOrNull(5000) {
+                        process.inputStream.bufferedReader().readText()
+                    }
+                    if (output == null) {
+                        runCatching { process.destroyForcibly() }
+                        Log.w(TAG, "trialShizukuArp refused: timeout after 5000ms")
+                        JSObject().put("result", "refused")
+                            .put("error", "timeout after 5000ms reading cat /proc/net/arp stdout")
+                    } else {
+                        Log.i(TAG, "trialShizukuArp ok: ${output.lineSequence().count()} lines")
+                        JSObject().put("result", "ok").put("output", output)
+                    }
+                }
+            } catch (e: Exception) {
+                val msg = exactError(e)
+                Log.w(TAG, "trialShizukuArp refused: $msg")
+                JSObject().put("result", "refused").put("error", msg)
+            }
+            call.resolve(result)
+        }
     }
 
     // ---- S5: disconnect reflection list + gated attempt ----

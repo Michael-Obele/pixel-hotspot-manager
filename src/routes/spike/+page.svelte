@@ -6,6 +6,8 @@
 	// Throwaway spike harness (S2-S6). Plain HTML only; no Material components (S7 not run).
 	let output = $state('');
 	let mac = $state('');
+	let connectIp = $state('');
+	let connectPort = $state('');
 
 	function show(label: string, value: unknown) {
 		const text = value instanceof Error ? value.message : JSON.stringify(value, null, 2);
@@ -21,6 +23,7 @@
 	}
 
 	let listenerHandle: PluginListenerHandle | undefined;
+	let tetheringListenerHandle: PluginListenerHandle | undefined;
 
 	onMount(() => {
 		Spike.addListener('softApCallbackEvent', (event) => {
@@ -35,8 +38,21 @@
 				});
 			});
 
+		Spike.addListener('tetheringEvent', (event) => {
+			show('event tetheringEvent', event);
+		})
+			.then((handle) => {
+				tetheringListenerHandle = handle;
+			})
+			.catch((e: unknown) => {
+				show('addListener tetheringEvent failed', {
+					error: e instanceof Error ? e.message : String(e)
+				});
+			});
+
 		return () => {
 			listenerHandle?.remove();
+			tetheringListenerHandle?.remove();
 		};
 	});
 </script>
@@ -75,6 +91,30 @@
 	<button onclick={() => run('trialDisconnect', () => Spike.trialDisconnect({ mac }))}>
 		S5 try disconnect (debug-gated)
 	</button>
+</p>
+<p>
+	<label>
+		IP
+		<input bind:value={connectIp} placeholder="10.118.67.160" />
+	</label>
+	<label>
+		Port
+		<input bind:value={connectPort} placeholder="443" />
+	</label>
+	<button
+		onclick={() =>
+			run('trialConnectOne', () =>
+				Spike.trialConnectOne({ ip: connectIp, port: Number(connectPort) })
+			)}
+	>
+		Connect one
+	</button>
+</p>
+<p>
+	<button onclick={() => run('trialTetheringCallback', () => Spike.trialTetheringCallback())}>
+		Tethering callback
+	</button>
+	<button onclick={() => run('trialShizukuArp', () => Spike.trialShizukuArp())}>Shizuku ARP</button>
 </p>
 <p>
 	<button onclick={() => run('trialWatchStart', () => Spike.trialWatchStart())}>S6 start watch</button>

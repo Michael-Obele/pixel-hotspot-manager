@@ -9,8 +9,23 @@ import { registerPlugin, type PluginListenerHandle } from '@capacitor/core';
 export interface RegisteredResult {
 	result: string;
 	methodTried?: string;
+	signaturesTried?: string[];
 	interfaceClass?: string;
 	detail?: string;
+	error?: string;
+}
+
+export interface ConnectOneResult {
+	ip: string;
+	port: number;
+	/** connected | refused | invalid_argument | exact exception simple name (e.g. SocketTimeoutException). */
+	state: string;
+	error: string;
+}
+
+export interface ShizukuArpResult {
+	result: string;
+	output?: string;
 	error?: string;
 }
 
@@ -121,6 +136,12 @@ export interface SoftApCallbackEvent {
 	at: number;
 }
 
+export interface TetheringCallbackEvent {
+	method: string;
+	detail: string;
+	at: number;
+}
+
 export interface SpikePlugin {
 	trialSoftApCallback(): Promise<RegisteredResult>;
 	trialSoftApUnregister(): Promise<RegisteredResult>;
@@ -128,6 +149,10 @@ export interface SpikePlugin {
 	trialSweep(): Promise<SweepResult>;
 	trialConnectSweep(): Promise<ConnectSweepResult>;
 	trialNeighNetlink(): Promise<NeighResult>;
+	trialConnectOne(options: { ip: string; port: number }): Promise<ConnectOneResult>;
+	trialTetheringCallback(): Promise<RegisteredResult>;
+	trialTetheringUnregister(): Promise<RegisteredResult>;
+	trialShizukuArp(): Promise<ShizukuArpResult>;
 	trialDisconnectList(): Promise<DisconnectListResult>;
 	trialDisconnect(options: { mac: string }): Promise<DisconnectResult>;
 	trialWatchStart(): Promise<WatchResult>;
@@ -135,6 +160,10 @@ export interface SpikePlugin {
 	addListener(
 		eventName: 'softApCallbackEvent',
 		listenerFunc: (event: SoftApCallbackEvent) => void
+	): Promise<PluginListenerHandle>;
+	addListener(
+		eventName: 'tetheringEvent',
+		listenerFunc: (event: TetheringCallbackEvent) => void
 	): Promise<PluginListenerHandle>;
 }
 
