@@ -1,6 +1,13 @@
 apply plugin: 'com.android.application'
 // AGP 9.4 ships built-in Kotlin support; applying org.jetbrains.kotlin.android conflicts with it.
 
+// Single source of truth for the app version: package.json "version".
+def pkgJson = new groovy.json.JsonSlurper().parse(file("../../package.json"))
+def pkgVersion = (pkgJson.version ?: "1.0.0").toString()
+def versionParts = pkgVersion.tokenize('.').collect { it.toInteger() }
+while (versionParts.size() < 3) versionParts << 0
+def pkgVersionCode = versionParts[0] * 10000 + versionParts[1] * 100 + versionParts[2]
+
 def androidxAppCompatVersion = rootProject.ext.androidxAppCompatVersion
 def androidxCoordinatorLayoutVersion = rootProject.ext.androidxCoordinatorLayoutVersion
 def coreSplashScreenVersion = rootProject.ext.coreSplashScreenVersion
@@ -17,8 +24,8 @@ android {
     defaultConfig {
         applicationId "com.michaelobele.phm"
         minSdkVersion rootProject.ext.minSdkVersion
-        versionCode 1
-        versionName "1.0"
+        versionCode pkgVersionCode
+        versionName pkgVersion
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
         aaptOptions {
              // Files and dirs to omit from the packaged assets dir, modified to accommodate modern web apps.
@@ -28,8 +35,14 @@ android {
     }
     buildTypes {
         release {
-            minifyEnabled true
-            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
+            // Personal sideload build: signed with the debug key (documented in
+            // the repo README; a proper upload key can replace it later, and
+            // changing signing identity breaks updates). No minification or
+            // shrinking: the reflection-heavy Shizuku/AIDL surface must not be
+            // obfuscated without device-verified keep rules.
+            signingConfig signingConfigs.debug
+            minifyEnabled false
+            shrinkResources false
         }
     }
 }

@@ -206,21 +206,41 @@ class PhmPlugin : Plugin() {
 
     private fun loadJournalLocked() {
         if (journalLoaded) return
-        journalLoaded = true
+        val f = journalFile()
         try {
-            val f = journalFile()
-            if (f.exists()) {
-                val root = JSONObject(f.readText())
-                journalNextSeq = root.optLong("nextSeq", 1L)
-                val arr = root.optJSONArray("entries")
-                if (arr != null) {
-                    for (i in 0 until arr.length()) {
-                        arr.optJSONObject(i)?.let { journalEntries.add(it) }
+            if (!f.exists()) {
+                // Explicitly absent file = empty journal: a successful load.
+                journalLoaded = true
+                return
+            }
+            val root = JSONObject(f.readText())
+            val loaded = mutableListOf<JSONObject>()
+            var maxSeq = 0L
+            val arr = root.optJSONArray("entries")
+            if (arr != null) {
+                for (i in 0 until arr.length()) {
+                    arr.optJSONObject(i)?.let {
+                        loaded.add(it)
+                        maxSeq = maxOf(maxSeq, it.optLong("seq", 0L))
                     }
                 }
             }
+            journalEntries.clear()
+            journalEntries.addAll(loaded)
+            // Recover nextSeq from the data itself: a torn write must never
+            // reissue a seq at or below a TS-advanced cursor.
+            journalNextSeq = maxOf(root.optLong("nextSeq", 1L), maxSeq + 1)
+            journalLoaded = true
+        } catch (e: java.io.FileNotFoundException) {
+            journalEntries.clear()
+            journalNextSeq = 1L
+            journalLoaded = true
         } catch (e: Exception) {
-            Log.w(TAG, "journal load failed: ${exactError(e)}")
+            // Corrupt/failed load: keep loaded=false so a later retry can
+            // succeed instead of poisoning the process with an empty journal.
+            journalEntries.clear()
+            journalNextSeq = 1L
+            Log.w(TAG, "journal load failed (will retry next append): ${exactError(e)}")
         }
     }
 
@@ -229,7 +249,13 @@ class PhmPlugin : Plugin() {
             .put("entries", org.json.JSONArray(journalEntries))
         val tmp = java.io.File(context.filesDir, "phm-journal.json.tmp")
         tmp.writeText(root.toString())
-        tmp.renameTo(journalFile())
+        if (!tmp.renameTo(journalFile())) {
+            // Keep entries in memory; the next append retries the persist with
+            // the full state. Surface via the caller's catch-log pattern.
+            throw java.io.IOException(
+                "journal renameTo failed (entries=${journalEntries.size}, nextSeq=$journalNextSeq)"
+            )
+        }
     }
 
     /** Append one presence transition. Never throws past the cycle. */
