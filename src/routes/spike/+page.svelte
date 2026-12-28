@@ -77,6 +77,11 @@
 	<button onclick={() => run('trialNeighNetlink', () => Spike.trialNeighNetlink())}>
 		Netlink neighbours
 	</button>
+	<button
+		onclick={() => run('trialBoundConnectSweep', () => Spike.trialBoundConnectSweep())}
+	>
+		Bound sweep
+	</button>
 </p>
 <p>
 	<button onclick={() => run('trialDisconnectList', () => Spike.trialDisconnectList())}>
@@ -108,6 +113,14 @@
 			)}
 	>
 		Connect one
+	</button>
+	<button
+		onclick={() =>
+			run('trialBoundConnect', () =>
+				Spike.trialBoundConnect({ ip: connectIp, port: Number(connectPort) })
+			)}
+	>
+		Bound connect
 	</button>
 </p>
 <p>

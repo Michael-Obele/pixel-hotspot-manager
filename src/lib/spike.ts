@@ -23,6 +23,29 @@ export interface ConnectOneResult {
 	error: string;
 }
 
+export interface BoundNetworkCandidate {
+	name: string;
+	score: number;
+	localAddresses: string[];
+	transports: string[];
+}
+
+export interface BoundConnectResult {
+	ip: string;
+	port: number;
+	/** connected | refused | invalid_argument | no_tethering_network | exact exception simple name. */
+	state: string;
+	network: { name: string; score: number } | null;
+	networks: BoundNetworkCandidate[];
+	error: string;
+	result?: string;
+}
+
+export interface BoundConnectSweepResult extends ConnectSweepResult {
+	network: { name: string; score: number } | null;
+	networks: BoundNetworkCandidate[];
+}
+
 export interface ShizukuArpResult {
 	result: string;
 	output?: string;
@@ -153,6 +176,8 @@ export interface SpikePlugin {
 	trialTetheringCallback(): Promise<RegisteredResult>;
 	trialTetheringUnregister(): Promise<RegisteredResult>;
 	trialShizukuArp(): Promise<ShizukuArpResult>;
+	trialBoundConnect(options: { ip: string; port: number }): Promise<BoundConnectResult>;
+	trialBoundConnectSweep(): Promise<BoundConnectSweepResult>;
 	trialDisconnectList(): Promise<DisconnectListResult>;
 	trialDisconnect(options: { mac: string }): Promise<DisconnectResult>;
 	trialWatchStart(): Promise<WatchResult>;

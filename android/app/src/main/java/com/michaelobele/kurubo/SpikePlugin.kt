@@ -3,6 +3,7 @@ package com.michaelobele.kurubo
 import android.content.Context
 import android.content.pm.PackageManager
 import android.net.ConnectivityManager
+import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.wifi.WifiManager
 import android.os.Handler
@@ -712,6 +713,216 @@ class SpikePlugin : Plugin() {
                     .put("state", e.javaClass.simpleName).put("error", exactError(e))
             }
             call.resolve(result)
+        }
+    }
+
+    // ---- M1d: sockets bound to the tethering Network ----
+
+    private data class BoundNetwork(
+        val network: Network,
+        val name: String,
+        val score: Int,
+        val localAddresses: List<String>,
+        val transports: List<String>
+    )
+
+    private data class BoundSelection(
+        val best: BoundNetwork?,
+        val candidates: List<BoundNetwork>,
+        val own: OwnAddress
+    )
+
+    private fun networksJson(candidates: List<BoundNetwork>): JSArray {
+        val arr = JSArray()
+        for (c in candidates) {
+            arr.put(
+                JSObject().put("name", c.name).put("score", c.score)
+                    .put("localAddresses", JSArray(c.localAddresses))
+                    .put("transports", JSArray(c.transports))
+            )
+        }
+        return arr
+    }
+
+    private fun selectBoundNetwork(): BoundSelection {
+        val own = deriveOwnApAddress()
+        val ownIp = own.ip
+        val ownIface = own.source.removePrefix("linkProperties:")
+            .takeIf { own.source.startsWith("linkProperties:") }
+        val scored = mutableListOf<BoundNetwork>()
+        try {
+            val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            if (cm != null) {
+                for (network in cm.allNetworks) {
+                    val lp = cm.getLinkProperties(network) ?: continue
+                    val caps = cm.getNetworkCapabilities(network)
+                    val ifaceNames = listOfNotNull(runCatching { lp.interfaceName }.getOrNull())
+                    val localAddresses = lp.linkAddresses.mapNotNull { la ->
+                        (la.address as? Inet4Address)?.takeIf { !it.isLoopbackAddress() }?.hostAddress
+                    }
+                    var score = 0
+                    if (ownIp != null && localAddresses.contains(ownIp)) score += 100
+                    if (ifaceNames.any { it.contains("ap", ignoreCase = true) || it == ownIface }) score += 10
+                    val transportNames = mutableListOf<String>()
+                    if (caps != null) {
+                        if (caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) transportNames.add("CELLULAR")
+                        if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) transportNames.add("WIFI")
+                        if (caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)) transportNames.add("ETHERNET")
+                        if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) transportNames.add("VPN")
+                        if (caps.hasTransport(NetworkCapabilities.TRANSPORT_BLUETOOTH)) transportNames.add("BLUETOOTH")
+                    }
+                    val candidate = BoundNetwork(
+                        network, ifaceNames.joinToString(","), score, localAddresses, transportNames
+                    )
+                    scored.add(candidate)
+                    Log.i(TAG, "BoundNetwork candidate: name=${candidate.name} score=$score " +
+                        "local=$localAddresses transports=$transportNames")
+                }
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "selectBoundNetwork failed: ${exactError(e)}")
+        }
+        val best = scored.maxByOrNull { it.score }?.takeIf { it.score > 0 }
+        return BoundSelection(best, scored, own)
+    }
+
+    @PluginMethod
+    fun trialBoundConnect(call: PluginCall) {
+        val ip = call.getString("ip")?.trim()
+        val port = call.getInt("port")
+        fun invalid(reason: String): JSObject =
+            JSObject().put("ip", ip ?: "").put("port", port ?: 0)
+                .put("state", "invalid_argument").put("error", reason)
+        if (ip.isNullOrEmpty()) {
+            call.resolve(invalid("missing ip: an explicit IPv4 literal argument is required, no default exists"))
+            return
+        }
+        if (!isIpv4Literal(ip)) {
+            call.resolve(invalid("ip is not an IPv4 literal: $ip"))
+            return
+        }
+        if (port == null) {
+            call.resolve(invalid("missing port: an explicit port argument is required, no default exists"))
+            return
+        }
+        if (port !in 1..65535) {
+            call.resolve(invalid("port out of range 1..65535: $port"))
+            return
+        }
+        CoroutineScope(Dispatchers.IO).launch {
+            val selection = selectBoundNetwork()
+            val best = selection.best
+            if (best == null) {
+                val msg = "no_tethering_network: best candidate score <= 0 (ownApAddress=${selection.own.ip})"
+                Log.w(TAG, "trialBoundConnect: $msg")
+                call.resolve(
+                    JSObject().put("ip", ip).put("port", port)
+                        .put("state", "no_tethering_network").put("result", "no_tethering_network")
+                        .put("error", msg)
+                        .put("networks", networksJson(selection.candidates))
+                )
+                return@launch
+            }
+            val networkObj = JSObject().put("name", best.name).put("score", best.score)
+            val result = try {
+                best.network.socketFactory.createSocket().use { s ->
+                    val boundLocal = runCatching { s.localSocketAddress?.toString() }.getOrNull() ?: "unknown"
+                    s.connect(InetSocketAddress(ip, port), 1500)
+                    val localAfter = runCatching { s.localSocketAddress?.toString() }.getOrNull() ?: boundLocal
+                    Log.i(TAG, "trialBoundConnect $ip:$port connected via ${best.name} local=$localAfter")
+                    JSObject().put("ip", ip).put("port", port).put("state", "connected")
+                        .put("network", networkObj).put("error", "")
+                        .put("networks", networksJson(selection.candidates))
+                }
+            } catch (e: ConnectException) {
+                val text = (e.message ?: "") + " " + (e.cause?.message ?: "")
+                val state = if (text.contains("refused", ignoreCase = true)) "refused" else e.javaClass.simpleName
+                Log.w(TAG, "trialBoundConnect $ip:$port via ${best.name} -> $state: ${exactError(e)}")
+                JSObject().put("ip", ip).put("port", port).put("state", state)
+                    .put("network", networkObj).put("error", exactError(e))
+                    .put("networks", networksJson(selection.candidates))
+            } catch (e: Exception) {
+                Log.w(TAG, "trialBoundConnect $ip:$port via ${best.name} -> ${e.javaClass.simpleName}: ${exactError(e)}")
+                JSObject().put("ip", ip).put("port", port)
+                    .put("state", e.javaClass.simpleName)
+                    .put("network", networkObj).put("error", exactError(e))
+                    .put("networks", networksJson(selection.candidates))
+            }
+            call.resolve(result)
+        }
+    }
+
+    @PluginMethod
+    fun trialBoundConnectSweep(call: PluginCall) {
+        CoroutineScope(Dispatchers.IO).launch {
+            val started = System.currentTimeMillis()
+            val selection = selectBoundNetwork()
+            val best = selection.best
+            val ownIp = selection.own.ip
+            if (best == null || ownIp == null) {
+                val msg = "no_tethering_network: best score=${best?.score ?: 0} ownApAddress=$ownIp"
+                Log.w(TAG, "trialBoundConnectSweep: $msg")
+                call.resolve(
+                    JSObject().put("result", "no_tethering_network").put("error", msg)
+                        .put("candidates", JSArray(selection.own.candidates))
+                        .put("networks", networksJson(selection.candidates))
+                        .put("responders", JSArray())
+                        .put("probedCount", 0)
+                )
+                return@launch
+            }
+            val prefix = ownIp.substringBeforeLast(".")
+            val ownHost = ownIp.substringAfterLast(".").toIntOrNull()
+            val ports = listOf(443, 80, 53)
+            val hosts = (1..254).filter { it != ownHost }
+            val factory = best.network.socketFactory
+            val probed = hosts.map { host ->
+                async {
+                    val ip = "$prefix.$host"
+                    val portStates = linkedMapOf<Int, String>()
+                    for (port in ports) {
+                        portStates[port] = try {
+                            factory.createSocket().use { s ->
+                                s.connect(InetSocketAddress(ip, port), 800)
+                                "connected"
+                            }
+                        } catch (e: ConnectException) {
+                            val text = (e.message ?: "") + " " + (e.cause?.message ?: "")
+                            if (text.contains("refused", ignoreCase = true)) "refused" else "timeout"
+                        } catch (e: SocketTimeoutException) {
+                            "timeout"
+                        } catch (e: Exception) {
+                            "timeout"
+                        }
+                    }
+                    val state = when {
+                        portStates.values.contains("connected") -> "connected"
+                        portStates.values.contains("refused") -> "refused"
+                        else -> "timeout"
+                    }
+                    Triple(ip, state, portStates)
+                }
+            }.awaitAll()
+            val duration = System.currentTimeMillis() - started
+            val arr = JSArray()
+            for ((ip, state, portStates) in probed) {
+                if (state == "timeout") continue
+                val portsObj = JSObject()
+                for ((port, portState) in portStates) portsObj.put(port.toString(), portState)
+                arr.put(JSObject().put("ip", ip).put("state", state).put("ports", portsObj))
+                Log.i(TAG, "trialBoundConnectSweep responder: $ip $state $portStates")
+            }
+            Log.i(TAG, "trialBoundConnectSweep: own=$ownIp via ${best.name} score=${best.score} probed=${hosts.size} in ${duration}ms")
+            call.resolve(
+                JSObject().put("result", "ok")
+                    .put("ownApAddress", ownIp).put("subnet", "$prefix.0/24").put("source", selection.own.source)
+                    .put("candidates", JSArray(selection.own.candidates))
+                    .put("network", JSObject().put("name", best.name).put("score", best.score))
+                    .put("networks", networksJson(selection.candidates))
+                    .put("sweepDurationMs", duration)
+                    .put("responders", arr)
+                    .put("probedCount", hosts.size)
+            )
         }
     }
 
