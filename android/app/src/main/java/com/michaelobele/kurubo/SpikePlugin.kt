@@ -506,36 +506,40 @@ class SpikePlugin : Plugin() {
         val result: JSObject = try {
             val socketFd = Os.socket(OsConstants.AF_NETLINK, OsConstants.SOCK_RAW, OsConstants.NETLINK_ROUTE)
             fd = socketFd
-            runCatching {
-                Os.setsockoptTimeval(
-                    socketFd, OsConstants.SOL_SOCKET, OsConstants.SO_RCVTIMEO,
-                    StructTimeval.fromMillis(3000)
-                )
-            }.onFailure { e -> Log.w(TAG, "setsockopt SO_RCVTIMEO failed: ${exactError(e)}") }
+            // Not best-effort: without SO_RCVTIMEO a recv can block past the deadline,
+            // so a failure here throws into the refused path with exact errno text.
+            Os.setsockoptTimeval(
+                socketFd, OsConstants.SOL_SOCKET, OsConstants.SO_RCVTIMEO,
+                StructTimeval.fromMillis(3000)
+            )
             val sockaddr = reflectiveNetlinkAddress()
             Os.bind(socketFd, sockaddr)
             Log.i(TAG, "trialNeighNetlink: socket bound, requesting RTM_GETNEIGH filteredTo=$filteredTo index=$targetIndex")
 
-            // nlmsghdr (16) + ndmsg (12): RTM_GETNEIGH=30, flags NLM_F_REQUEST|NLM_F_DUMP=0x301.
-            val request = ByteBuffer.allocate(28).order(ByteOrder.nativeOrder())
-            request.putInt(28)
+            // nlmsghdr (16) + ndmsg (16): RTM_GETNEIGH=30, flags NLM_F_REQUEST|NLM_F_DUMP=0x301.
+            // struct ndmsg is 16 bytes: family u8, pad u8, type u16, ifindex s32, state u16,
+            // flags u16, greycache u8, pad2 u8 (14 bytes of fields + 2 tail alignment bytes).
+            val request = ByteBuffer.allocate(32).order(ByteOrder.nativeOrder())
+            request.putInt(32)
             request.putShort(30)
             request.putShort(0x301)
             request.putInt(1)
             request.putInt(0)
             request.put(OsConstants.AF_INET.toByte()) // ndm_family
-            request.put(0) // ndm_pad1
-            request.putShort(0) // ndm_pad2
+            request.put(0) // ndm_pad
+            request.putShort(0) // ndm_type
             request.putInt(targetIndex) // ndm_ifindex (0 = all interfaces)
             request.putShort(0) // ndm_state
             request.putShort(0) // ndm_flags
-            request.put(0) // ndm_type
-            request.put(0) // ndm_pad3
+            request.put(0) // ndm_greycache
+            request.put(0) // ndm_pad2
+            request.putShort(0) // tail alignment padding to 16-byte ndmsg
             request.flip()
             Os.sendto(socketFd, request.array(), 0, request.remaining(), 0, sockaddr)
 
             val entries = mutableListOf<JSObject>()
             var rawMessages = 0
+            var kernelError: String? = null
             var done = false
             var iterations = 0
             val deadline = System.currentTimeMillis() + 4000
@@ -548,27 +552,37 @@ class SpikePlugin : Plugin() {
                 val data = buffer.array()
                 var offset = 0
                 while (offset + 16 <= n) {
-                    val view = ByteBuffer.wrap(data, offset, n - offset).order(ByteOrder.nativeOrder())
+                    // Slice so absolute indexes are relative to this message, not the datagram start.
+                    val view = ByteBuffer.wrap(data).slice(offset, n - offset).order(ByteOrder.nativeOrder())
                     val msgLen = view.getInt(0)
                     val msgType = view.getShort(4).toInt()
                     if (msgLen < 16) break
                     rawMessages++
                     when (msgType) {
-                        2 -> { // NLMSG_ERROR: payload is nlmsgerr { int error; ... }
+                        2 -> { // NLMSG_ERROR: payload is nlmsgerr { int error; ... } (kernel refusal)
                             val errno = if (msgLen >= 20) view.getInt(16) else -1
-                            Log.w(TAG, "trialNeighNetlink NLMSG_ERROR errno=$errno")
+                            val errnoName = when (errno) {
+                                -1 -> "EPERM"
+                                -13 -> "EACCES"
+                                -22 -> "EINVAL"
+                                -2 -> "ENOENT"
+                                -95 -> "EOPNOTSUPP"
+                                else -> "errno_$errno"
+                            }
+                            kernelError = "NLMSG_ERROR errno=$errno ($errnoName)"
+                            Log.w(TAG, "trialNeighNetlink refused: $kernelError")
                             done = true
                         }
                         3 -> done = true // NLMSG_DONE
-                        30 -> { // RTM_NEWNEIGH: ndmsg at +16, attributes at +28
+                        30 -> { // RTM_NEWNEIGH: ndmsg (16 bytes) at +16, attributes at +32
                             val ifIndex = view.getInt(16 + 4)
                             val state = view.get(16 + 8).toInt() and 0xff
                             var ip: String? = null
                             var mac: String? = null
                             var attrIndex = ifIndex
-                            var aoff = 16 + 12
-                            val msgEnd = minOf(offset + msgLen, n)
-                            while (aoff + 4 <= msgEnd - offset) {
+                            var aoff = 32
+                            val msgEnd = minOf(msgLen, n - offset)
+                            while (aoff + 4 <= msgEnd) {
                                 val rtaLen = view.getShort(aoff).toInt() and 0xffff
                                 val rtaType = view.getShort(aoff + 2).toInt() and 0xffff
                                 if (rtaLen < 4) break
@@ -601,15 +615,26 @@ class SpikePlugin : Plugin() {
                         }
                         else -> Log.i(TAG, "trialNeighNetlink skipping msgType=$msgType len=$msgLen")
                     }
+                    if (kernelError != null) break
                     offset += (msgLen + 3) and -4
                 }
             }
-            JSObject().put("result", "ok")
-                .put("entries", JSArray(entries))
-                .put("count", entries.size)
-                .put("rawCount", rawMessages)
-                .put("filteredTo", filteredTo)
-                .put("interfaceIndex", targetIndex)
+            if (kernelError != null) {
+                // Kernel refusal surfaces as refused, keeping any entries parsed before it.
+                JSObject().put("result", "refused").put("error", kernelError)
+                    .put("entries", JSArray(entries))
+                    .put("count", entries.size)
+                    .put("rawCount", rawMessages)
+                    .put("filteredTo", filteredTo)
+                    .put("interfaceIndex", targetIndex)
+            } else {
+                JSObject().put("result", "ok")
+                    .put("entries", JSArray(entries))
+                    .put("count", entries.size)
+                    .put("rawCount", rawMessages)
+                    .put("filteredTo", filteredTo)
+                    .put("interfaceIndex", targetIndex)
+            }
         } catch (e: ErrnoException) {
             val msg = exactError(e) + " errno=" + e.errno
             Log.w(TAG, "trialNeighNetlink refused: $msg")
