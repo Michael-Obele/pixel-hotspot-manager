@@ -112,6 +112,7 @@ export interface PhmPlugin {
 	blockClient(options: { mac: string }): Promise<PhmBlockResult>;
 	unblockClient(options: { mac: string }): Promise<PhmBlockResult>;
 	setWatchEnabled(options: { enabled: boolean }): Promise<PhmWatchResult>;
+	getWatchState(): Promise<{ enabled: boolean; callbackLive: boolean; backgroundOn: boolean }>;
 	setWatchConfig(options: {
 		intervalSeconds: number;
 		alertOnJoin: boolean;

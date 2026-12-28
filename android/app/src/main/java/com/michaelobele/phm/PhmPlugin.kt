@@ -926,6 +926,25 @@ class PhmPlugin : Plugin() {
             return
         }
         CoroutineScope(Dispatchers.IO).launch {
+            // Idempotent enable: already enabled -> no-op returning current
+            // state. Never clears the alert tracker or restarts the poll loop
+            // without a real stopped->watching transition.
+            if (enabled && watchEnabledCached) {
+                var liveNow = false
+                try {
+                    val svc = phmService
+                    if (svc != null && svc.asBinder().pingBinder()) {
+                        liveNow = JSONObject(svc.snapshot()).optBoolean("callbackLive", false)
+                    }
+                } catch (e: Exception) {
+                    Log.w(TAG, "getWatchState snapshot failed: ${exactError(e)}")
+                }
+                call.resolve(
+                    JSObject().put("enabled", true).put("callbackLive", liveNow)
+                        .put("result", "already_watching")
+                )
+                return@launch
+            }
             val (outcome, service) = awaitService()
             if (service == null) {
                 if (!enabled) {
@@ -941,6 +960,7 @@ class PhmPlugin : Plugin() {
             }
             try {
                 if (enabled) {
+                    val wasEnabled = watchEnabledCached
                     val parsed = JSONObject(service.startWatch())
                     val result = parsed.optString("result", "")
                     val live = parsed.optBoolean("callbackLive", false)
@@ -954,7 +974,12 @@ class PhmPlugin : Plugin() {
                     if (result == "refused") {
                         out.put("error", parsed.optString("error", ""))
                         watchEnabledCached = false
+                    } else if (result == "already_watching" && wasEnabled) {
+                        // No real transition: leave tracker and loop untouched.
+                        watchEnabledCached = true
                     } else {
+                        // Real transition (registered, or already_watching with no
+                        // cached enable state): reset tracker, (re)start loop/FGS.
                         watchEnabledCached = true
                         synchronized(alertTracker) { alertTracker.clear() }
                         if (watchInBackground) startFgs()
@@ -1009,6 +1034,25 @@ class PhmPlugin : Plugin() {
         call.resolve(
             JSObject().put("ok", false).put("intent", "none")
                 .put("error", lastError?.let { exactError(it) } ?: "no settings intent available")
+        )
+    }
+
+    /** UI truth for watch state: plugin fields + live service snapshot. */
+    @PluginMethod
+    fun getWatchState(call: PluginCall) {
+        var callbackLive = false
+        try {
+            val svc = phmService
+            if (svc != null && svc.asBinder().pingBinder()) {
+                callbackLive = JSONObject(svc.snapshot()).optBoolean("callbackLive", false)
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "getWatchState snapshot failed: ${exactError(e)}")
+        }
+        call.resolve(
+            JSObject().put("enabled", watchEnabledCached)
+                .put("callbackLive", callbackLive)
+                .put("backgroundOn", fgsRunning)
         )
     }
 

@@ -20,6 +20,7 @@
 	} from '#lib/stores.js';
 	import { vendorForMac } from '#lib/oui.js';
 	import { ICON_PATHS } from '#lib/icons.js';
+	import { rowKeydown } from '#lib/rows.js';
 
 	let loading = $state(true);
 	let probing = $state(false);
@@ -33,13 +34,6 @@
 	const storeDevices = $derived<DeviceRecord[]>((live.current ?? []) as unknown as DeviceRecord[]);
 
 	const connectedFingerprints = $derived(new Set(currentClients.map((c) => c.fingerprint)));
-
-	function rowKeydown(event: KeyboardEvent, fingerprint: string): void {
-		if (event.key === 'Enter' || event.key === ' ') {
-			event.preventDefault();
-			void goto(`/device/${encodeURIComponent(fingerprint)}`);
-		}
-	}
 
 	function deviceFor(client: PhmClient): DeviceRecord | undefined {
 		return storeDevices.find((d) => d.fingerprint === client.fingerprint);

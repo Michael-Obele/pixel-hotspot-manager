@@ -3,6 +3,7 @@
 	import { Button, IconButton, List, ListItem } from 'material/svelte';
 	import { db, type DeviceRecord, type SessionRecord } from '#lib/stores.js';
 	import { ICON_PATHS } from '#lib/icons.js';
+	import { rowKeydown } from '#lib/rows.js';
 
 	let selected = $state<string>('all');
 
@@ -97,6 +98,7 @@
 					class="history-row"
 					tabindex={0}
 					onclick={() => goto(`/device/${encodeURIComponent(session.fingerprint)}`)}
+					onkeydown={(event) => rowKeydown(event, session.fingerprint)}
 					headline={deviceLabel(session.fingerprint)}
 					supportingText={sessionSupporting(session)}
 				/>

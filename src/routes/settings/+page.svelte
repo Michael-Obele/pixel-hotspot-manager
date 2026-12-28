@@ -65,6 +65,12 @@
 		(async () => {
 			settings = await getSettings();
 			await refreshPermission();
+			try {
+				const watchState = await Phm.getWatchState();
+				watchOn = watchState.enabled;
+			} catch (e) {
+				console.warn('getWatchState failed', e);
+			}
 			// Reflect current foreground-watch state through the plugin result path:
 			// enabling is idempotent in the service, disabling is covered by the toggle.
 		})();
