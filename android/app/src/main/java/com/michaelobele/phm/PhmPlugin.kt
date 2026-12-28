@@ -76,7 +76,7 @@ class PhmPlugin : Plugin() {
 
     /**
      * Returns (outcome, service). Degraded-reason mapping (the ONE mapping for
-     * every Phm return; the spike plugin keeps its own strings):
+     * every Phm return):
      *  - Shizuku binder absent        -> "shizuku_not_running"
      *  - grant missing (request sent) -> "permission_required"
      *  - bind/service failure         -> "refused: ..." at this layer, mapped by
@@ -136,7 +136,7 @@ class PhmPlugin : Plugin() {
 
     private fun iso(ms: Long): String = Instant.ofEpochMilli(ms).toString()
 
-    // ---- own SoftAP address derivation (app-uid LinkProperties, spike-proven) ----
+    // ---- own SoftAP address derivation (app-uid LinkProperties) ----
 
     private fun deriveOwnApAddress(): Pair<String?, String> {
         var best: Pair<String, Int>? = null
@@ -528,6 +528,53 @@ class PhmPlugin : Plugin() {
                 .put("clientCount", clientCount)
                 .put("degradedReason", degradedReason ?: JSONObject.NULL)
             call.resolve(out)
+        }
+    }
+
+    /**
+     * Blocked MACs from the live SoftApConfiguration (via the service summary's
+     * blocked-list field). Degraded shapes mirror the other data methods.
+     */
+    @PluginMethod
+    fun getBlockedMacs(call: PluginCall) {
+        CoroutineScope(Dispatchers.IO).launch {
+            val (outcome, service) = awaitService()
+            if (service == null) {
+                call.resolve(JSObject().put("macs", JSArray()).put("degradedReason", outcome ?: JSONObject.NULL))
+                return@launch
+            }
+            try {
+                val parsed = JSONObject(service.softApConfigSummary())
+                if (parsed.optString("result") != "ok") {
+                    call.resolve(
+                        JSObject().put("macs", JSArray())
+                            .put("degradedReason", "service_unavailable")
+                            .put("error", parsed.optString("error", "softApConfigSummary failed"))
+                    )
+                    return@launch
+                }
+                val macs = JSArray()
+                val found = linkedSetOf<String>()
+                val fields = parsed.optJSONArray("fields")
+                if (fields != null) {
+                    for (i in 0 until fields.length()) {
+                        val field = fields.optJSONObject(i) ?: continue
+                        if (!field.optString("name").lowercase().contains("block")) continue
+                        for (match in MAC_REGEX.findAll(field.optString("value", ""))) {
+                            found.add(match.value.lowercase())
+                        }
+                    }
+                }
+                for (mac in found) macs.put(mac)
+                call.resolve(JSObject().put("macs", macs).put("degradedReason", JSONObject.NULL))
+            } catch (e: Exception) {
+                Log.w(TAG, "getBlockedMacs failed: ${exactError(e)}")
+                call.resolve(
+                    JSObject().put("macs", JSArray())
+                        .put("degradedReason", "service_unavailable")
+                        .put("error", exactError(e))
+                )
+            }
         }
     }
 

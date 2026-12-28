@@ -687,7 +687,7 @@ public class PhmUserService extends IPhmUserService.Stub {
         return out;
     }
 
-    // ---- SoftApConfiguration blocked-list trials (all reflective; the public
+    // ---- SoftApConfiguration blocked-list handling (all reflective; the public
     // stub exposes no get/setSoftApConfiguration and no blocked-list surface) ----
 
     private static class SoftApConfigRead {

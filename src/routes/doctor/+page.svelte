@@ -1,0 +1,284 @@
+<script lang="ts">
+	import { onMount } from 'svelte';
+	import { goto } from '$app/navigation';
+	import { Button, Card, Dialog, IconButton, List, ListItem, Snackbar } from 'material/svelte';
+	import { Phm, PhmValidated, type PhmCapabilities, type PhmHotspotState } from '#lib/phm.js';
+	import { clearHistory, getSettings, updateSettings, type SettingsRecord } from '#lib/stores.js';
+	import { applyTheme } from '#lib/theme.js';
+	import { ICON_PATHS } from '#lib/icons.js';
+
+	let capabilities = $state<PhmCapabilities | null>(null);
+	let hotspot = $state<PhmHotspotState | null>(null);
+	let clientCount = $state(0);
+	let blockedCount = $state(0);
+	let settings = $state<SettingsRecord | null>(null);
+	let clearOpen = $state(false);
+	let snackbarOpen = $state(false);
+	let snackbarMessage = $state('');
+
+	function showSnack(message: string) {
+		snackbarMessage = message;
+		snackbarOpen = true;
+	}
+
+	function display(value: string | number | boolean | null | undefined): string {
+		if (value === null || value === undefined || value === '') return 'unknown';
+		return String(value);
+	}
+
+	async function load(): Promise<void> {
+		const [caps, state, clients] = await Promise.all([
+			PhmValidated.getCapabilities(),
+			PhmValidated.getHotspotState(),
+			PhmValidated.getClients()
+		]);
+		capabilities = caps;
+		hotspot = state;
+		clientCount = clients.clients.length;
+		try {
+			const blocked = await Phm.getBlockedMacs();
+			blockedCount = blocked.degradedReason ? 0 : blocked.macs.length;
+		} catch {
+			blockedCount = 0;
+		}
+	}
+
+	async function reprobe(): Promise<void> {
+		const result = await PhmValidated.probeNow();
+		clientCount = result.clients.length;
+		showSnack(`Probed in ${result.durationMs} ms · ${result.clients.length} clients`);
+		await load();
+	}
+
+	async function copyText(text: string): Promise<void> {
+		try {
+			await navigator.clipboard.writeText(text);
+		} catch {
+			const ta = document.createElement('textarea');
+			ta.value = text;
+			ta.style.position = 'fixed';
+			ta.style.opacity = '0';
+			document.body.appendChild(ta);
+			ta.select();
+			try {
+				document.execCommand('copy');
+			} finally {
+				ta.remove();
+			}
+		}
+	}
+
+	async function copyReport(): Promise<void> {
+		const caps = capabilities;
+		const lines = [
+			'Pixel Hotspot Manager diagnostics',
+			`Model: ${display(caps?.model)}`,
+			`Android: ${display(caps?.androidVersion)} (SDK ${display(caps?.sdkInt)})`,
+			`Shizuku running: ${display(caps?.shizukuRunning)}`,
+			`Shizuku granted: ${display(caps?.shizukuGranted)}`,
+			`Service bound: ${display(caps?.serviceBound)}`,
+			`Callback live: ${display(caps?.callbackLive)}`,
+			`ARP readable via service: ${display(caps?.arpReadableViaService)}`,
+			`Block writable: ${display(caps?.blockWritable)}`,
+			`Hotspot state: ${display(hotspot?.state ?? caps?.hotspotState)}`,
+			`SSID: ${display(hotspot?.ssid ?? caps?.hotspotSsid)}`,
+			`Band: ${display(hotspot?.band ?? caps?.hotspotBand)}`,
+			`Frequency MHz: ${display(hotspot?.frequencyMhz ?? caps?.hotspotFrequencyMhz)}`,
+			`Frequency source: ${display(caps?.frequencySource)}`,
+			`Max clients: ${display(caps?.maxClients)}`,
+			`Subnet: ${display(caps?.subnet)}`,
+			`Own AP address: ${display(caps?.ownApAddress)}`,
+			`Clients: ${clientCount}`,
+			`Blocked: ${blockedCount}`,
+			`Degraded reason: ${display(caps?.degradedReason)}`
+		];
+		await copyText(lines.join('\n'));
+		showSnack('Report copied');
+	}
+
+	async function setTheme(mode: SettingsRecord['themeMode']): Promise<void> {
+		settings = await updateSettings({ themeMode: mode });
+		applyTheme(settings.themeMode, settings.seedColor);
+	}
+
+	async function setIntervalSeconds(seconds: number): Promise<void> {
+		settings = await updateSettings({ probeIntervalSeconds: seconds });
+	}
+
+	async function confirmClearHistory(): Promise<void> {
+		clearOpen = false;
+		await clearHistory();
+		showSnack('History cleared');
+	}
+
+	onMount(() => {
+		(async () => {
+			settings = await getSettings();
+			await load();
+		})();
+	});
+</script>
+
+<main>
+	<header>
+		<IconButton aria-label="Back to devices" onclick={() => goto('/')}>
+			<svg width="24" height="24" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true" focusable="false">
+				<path d={ICON_PATHS.arrowBack} />
+			</svg>
+		</IconButton>
+		<h1>Doctor</h1>
+	</header>
+
+	<section aria-label="Shizuku status">
+		<h2>Shizuku</h2>
+		<Card>
+			<div class="card-body">
+				{#if !capabilities}
+					<p>Checking…</p>
+				{:else if !capabilities.shizukuRunning}
+					<p>Shizuku is not running. Start the Shizuku app, then refresh.</p>
+				{:else if !capabilities.shizukuGranted}
+					<p>Shizuku is running but Pixel Hotspot Manager does not have permission yet.</p>
+					<Button onclick={() => load()}>Request permission</Button>
+				{:else if !capabilities.serviceBound}
+					<p>Permission granted, but the hotspot service is not bound yet.</p>
+					<Button onclick={() => load()}>Retry</Button>
+				{:else}
+					<p>Connected. The hotspot service is running with shell access.</p>
+				{/if}
+			</div>
+		</Card>
+	</section>
+
+	<section aria-label="Capabilities">
+		<h2>Capabilities</h2>
+		{#if capabilities}
+			<List>
+				<ListItem headline="Android version" supportingText={display(capabilities.androidVersion)} />
+				<ListItem headline="SDK" supportingText={display(capabilities.sdkInt)} />
+				<ListItem headline="Model" supportingText={display(capabilities.model)} />
+				<ListItem headline="Hotspot state" supportingText={display(capabilities.hotspotState)} />
+				<ListItem headline="Shizuku running" supportingText={display(capabilities.shizukuRunning)} />
+				<ListItem headline="Shizuku granted" supportingText={display(capabilities.shizukuGranted)} />
+				<ListItem headline="Service bound" supportingText={display(capabilities.serviceBound)} />
+				<ListItem headline="Callback live" supportingText={display(capabilities.callbackLive)} />
+				<ListItem headline="ARP readable via service" supportingText={display(capabilities.arpReadableViaService)} />
+				<ListItem headline="Block writable" supportingText={display(capabilities.blockWritable)} />
+				<ListItem headline="Hotspot SSID" supportingText={display(capabilities.hotspotSsid)} />
+				<ListItem headline="Hotspot band" supportingText={display(capabilities.hotspotBand)} />
+				<ListItem headline="Hotspot frequency" supportingText={display(capabilities.hotspotFrequencyMhz)} />
+				<ListItem headline="Frequency source" supportingText={display(capabilities.frequencySource)} />
+				<ListItem headline="Max clients" supportingText={display(capabilities.maxClients)} />
+				<ListItem headline="Subnet" supportingText={display(capabilities.subnet)} />
+				<ListItem headline="Own AP address" supportingText={display(capabilities.ownApAddress)} />
+				<ListItem headline="Degraded reason" supportingText={display(capabilities.degradedReason)} />
+			</List>
+		{:else}
+			<p class="subtle">Loading capabilities…</p>
+		{/if}
+	</section>
+
+	<section aria-label="Hotspot state">
+		<h2>Hotspot</h2>
+		<Card>
+			<div class="card-body">
+				{#if hotspot}
+					<p>State: {display(hotspot.state)}</p>
+					<p>SSID: {display(hotspot.ssid)}</p>
+					<p>Band: {display(hotspot.band)}</p>
+					<p>Frequency: {display(hotspot.frequencyMhz)} MHz ({display(hotspot.frequencySource)})</p>
+					<p>Clients: {clientCount}</p>
+				{:else}
+					<p>Unknown</p>
+				{/if}
+			</div>
+		</Card>
+		<div class="row">
+			<Button onclick={() => reprobe()}>Re-probe</Button>
+			<Button onclick={() => copyReport()}>Copy report</Button>
+		</div>
+	</section>
+
+	<section aria-label="Display settings">
+		<h2>Display &amp; polling</h2>
+		<p class="subtle">Theme</p>
+		<div class="row" role="group" aria-label="Theme mode">
+			<Button disabled={settings?.themeMode === 'system'} onclick={() => setTheme('system')}>System</Button>
+			<Button disabled={settings?.themeMode === 'light'} onclick={() => setTheme('light')}>Light</Button>
+			<Button disabled={settings?.themeMode === 'dark'} onclick={() => setTheme('dark')}>Dark</Button>
+		</div>
+		<p class="subtle">Probe interval</p>
+		<div class="row" role="group" aria-label="Probe interval seconds">
+			{#each [3, 5, 10, 30] as seconds}
+				<Button disabled={settings?.probeIntervalSeconds === seconds} onclick={() => setIntervalSeconds(seconds)}>
+					{seconds}s
+				</Button>
+			{/each}
+		</div>
+	</section>
+
+	<section aria-label="Danger zone">
+		<h2>Danger zone</h2>
+		<p class="subtle">Clearing history removes sessions and events. Device names are kept.</p>
+		<Button onclick={() => (clearOpen = true)}>Clear history</Button>
+		<Dialog
+			open={clearOpen}
+			headline="Clear history?"
+			onclose={() => (clearOpen = false)}
+		>
+			Sessions and events will be deleted. Device names and notes stay.
+			{#snippet actions()}
+				<Button onclick={() => (clearOpen = false)}>Cancel</Button>
+				<Button onclick={() => confirmClearHistory()}>Clear history</Button>
+			{/snippet}
+		</Dialog>
+	</section>
+
+	<Snackbar bind:open={snackbarOpen} message={snackbarMessage} />
+</main>
+
+<style>
+	main {
+		max-width: 720px;
+		margin: 0 auto;
+		padding: 16px;
+		display: flex;
+		flex-direction: column;
+		gap: 20px;
+	}
+	header {
+		display: flex;
+		align-items: center;
+		gap: 8px;
+	}
+	h1 {
+		font-size: 22px;
+		font-weight: 500;
+	}
+	h2 {
+		font-size: 16px;
+		font-weight: 500;
+		margin: 8px 0;
+	}
+	.card-body {
+		padding: 16px;
+		display: flex;
+		flex-direction: column;
+		gap: 4px;
+	}
+	.row {
+		display: flex;
+		flex-wrap: wrap;
+		gap: 8px;
+		margin-top: 8px;
+	}
+	.subtle {
+		color: var(--mtrl-sys-color-on-surface-variant);
+	}
+	section {
+		display: flex;
+		flex-direction: column;
+		gap: 8px;
+		align-items: flex-start;
+	}
+</style>

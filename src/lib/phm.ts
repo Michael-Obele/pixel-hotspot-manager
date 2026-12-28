@@ -82,6 +82,12 @@ export interface PhmBlockResult {
 	error?: string;
 }
 
+export interface PhmBlockedMacs {
+	macs: string[];
+	degradedReason: string | null;
+	error?: string;
+}
+
 export interface PhmWatchResult {
 	enabled: boolean;
 	callbackLive?: boolean;
@@ -100,6 +106,7 @@ export interface PhmPlugin {
 	getCapabilities(): Promise<PhmCapabilities>;
 	getHotspotState(): Promise<PhmHotspotState>;
 	getClients(): Promise<PhmClientsResult>;
+	getBlockedMacs(): Promise<PhmBlockedMacs>;
 	probeNow(): Promise<PhmProbeResult>;
 	blockClient(options: { mac: string }): Promise<PhmBlockResult>;
 	unblockClient(options: { mac: string }): Promise<PhmBlockResult>;

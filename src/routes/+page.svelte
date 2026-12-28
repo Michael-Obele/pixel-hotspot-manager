@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
+	import { goto } from '$app/navigation';
 	import { Button, Card, IconButton, List, ListItem, Progress } from 'material/svelte';
 	import type { PluginListenerHandle } from '@capacitor/core';
 	import {
@@ -227,6 +228,18 @@
 <main>
 	<header>
 		<h1>Pixel Hotspot Manager</h1>
+		<IconButton aria-label="Open Doctor" onclick={() => goto('/doctor')}>
+			<svg
+				width="24"
+				height="24"
+				viewBox="0 0 24 24"
+				fill="currentColor"
+				aria-hidden="true"
+				focusable="false"
+			>
+				<path d={ICON_PATHS.info} />
+			</svg>
+		</IconButton>
 		<IconButton aria-label="Refresh devices" onclick={() => refreshAll(true)}>
 			<svg
 				width="24"
@@ -280,11 +293,13 @@
 			{:else}
 				<List>
 					{#each connected as client (client.fingerprint)}
-						<ListItem
-							headline={headlineFor(client)}
-							supportingText={`${client.ip ?? 'no IP'} · ${deviceFor(client)?.vendor || vendorForMac(client.mac)} · seen ${relativeTime(client.lastSeenAt)}`}
-							leadingAvatar={initialsFor(headlineFor(client))}
-						/>
+						<a class="row-link" href={`/device/${encodeURIComponent(client.fingerprint)}`}>
+							<ListItem
+								headline={headlineFor(client)}
+								supportingText={`${client.ip ?? 'no IP'} · ${deviceFor(client)?.vendor || vendorForMac(client.mac)} · seen ${relativeTime(client.lastSeenAt)}`}
+								leadingAvatar={initialsFor(headlineFor(client))}
+							/>
+						</a>
 					{/each}
 				</List>
 			{/if}
@@ -295,11 +310,13 @@
 				<h2>Recently seen</h2>
 				<List>
 					{#each recent as device (device.fingerprint)}
-						<ListItem
-							headline={recentHeadline(device)}
-							supportingText={`${device.macs.at(-1) ?? device.fingerprint} · ${device.vendor || 'Unknown vendor'} · seen ${relativeTime(device.lastSeenAt)}`}
-							leadingAvatar={initialsFor(recentHeadline(device))}
-						/>
+						<a class="row-link" href={`/device/${encodeURIComponent(device.fingerprint)}`}>
+							<ListItem
+								headline={recentHeadline(device)}
+								supportingText={`${device.macs.at(-1) ?? device.fingerprint} · ${device.vendor || 'Unknown vendor'} · seen ${relativeTime(device.lastSeenAt)}`}
+								leadingAvatar={initialsFor(recentHeadline(device))}
+							/>
+						</a>
 					{/each}
 				</List>
 			</section>
@@ -347,5 +364,10 @@
 	}
 	.degraded-title {
 		font-weight: 500;
+	}
+	.row-link {
+		display: block;
+		color: inherit;
+		text-decoration: none;
 	}
 </style>
