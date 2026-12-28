@@ -2,6 +2,7 @@ package com.michaelobele.phm
 
 import android.content.ComponentName
 import android.content.Context
+import android.content.Intent
 import android.content.ServiceConnection
 import android.content.pm.PackageManager
 import android.net.ConnectivityManager
@@ -727,6 +728,37 @@ class PhmPlugin : Plugin() {
                 )
             }
         }
+    }
+
+    /**
+     * Opens the system hotspot/tethering settings screen.
+     * Verified against the android-37 stub: Settings.ACTION_TETHER_SETTINGS is
+     * NOT in the public stub, so the literal "android.settings.WIFI_AP_SETTINGS"
+     * is tried first, then Settings.ACTION_SETTINGS, then exact refusal.
+     */
+    @PluginMethod
+    fun openHotspotSettings(call: PluginCall) {
+        val candidates = listOf(
+            "android.settings.WIFI_AP_SETTINGS",
+            android.provider.Settings.ACTION_SETTINGS
+        )
+        var lastError: Exception? = null
+        for (action in candidates) {
+            try {
+                val intent = Intent(action).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                context.startActivity(intent)
+                Log.i(TAG, "openHotspotSettings via $action")
+                call.resolve(JSObject().put("ok", true).put("intent", action))
+                return
+            } catch (e: Exception) {
+                lastError = e
+                Log.w(TAG, "openHotspotSettings $action failed: ${exactError(e)}")
+            }
+        }
+        call.resolve(
+            JSObject().put("ok", false).put("intent", "none")
+                .put("error", lastError?.let { exactError(it) } ?: "no settings intent available")
+        )
     }
 
     @PluginMethod
