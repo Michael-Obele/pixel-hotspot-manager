@@ -6,6 +6,10 @@ import android.net.NetworkCapabilities
 import android.net.wifi.WifiManager
 import android.os.Handler
 import android.os.Looper
+import android.system.ErrnoException
+import android.system.Os
+import android.system.OsConstants
+import android.system.StructTimeval
 import android.util.Log
 import com.getcapacitor.JSArray
 import com.getcapacitor.JSObject
@@ -24,8 +28,17 @@ import java.lang.reflect.InvocationHandler
 import java.lang.reflect.InvocationTargetException
 import java.lang.reflect.Method
 import java.lang.reflect.Proxy
+import java.io.FileDescriptor
+import java.net.ConnectException
 import java.net.Inet4Address
 import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.NetworkInterface
+import java.net.Socket
+import java.net.SocketAddress
+import java.net.SocketTimeoutException
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.util.concurrent.Executor
 import java.util.concurrent.Executors
 import java.util.concurrent.ExecutorService
@@ -377,6 +390,243 @@ class SpikePlugin : Plugin() {
                 .put("sweepDurationMs", duration)
                 .put("responders", arr))
         }
+    }
+
+    // ---- S4b: TCP-connect sweep (refused still proves a live host) ----
+
+    @PluginMethod
+    fun trialConnectSweep(call: PluginCall) {
+        CoroutineScope(Dispatchers.IO).launch {
+            val started = System.currentTimeMillis()
+            val own = deriveOwnApAddress()
+            val ownIp = own.ip
+            if (ownIp == null) {
+                Log.w(TAG, "trialConnectSweep: subnet_unknown")
+                call.resolve(JSObject().put("result", "refused")
+                    .put("error", "subnet_unknown: no SoftAP address from LinkProperties or DHCP gateway")
+                    .put("candidates", JSArray(own.candidates))
+                    .put("responders", JSArray())
+                    .put("probedCount", 0))
+                return@launch
+            }
+            val prefix = ownIp.substringBeforeLast(".")
+            val ownHost = ownIp.substringAfterLast(".").toIntOrNull()
+            val ports = listOf(443, 80, 53)
+            val hosts = (1..254).filter { it != ownHost }
+            val probed = hosts.map { host ->
+                async {
+                    val ip = "$prefix.$host"
+                    val portStates = linkedMapOf<Int, String>()
+                    for (port in ports) {
+                        portStates[port] = try {
+                            Socket().use { s ->
+                                s.connect(InetSocketAddress(ip, port), 250)
+                                "connected"
+                            }
+                        } catch (e: ConnectException) {
+                            val text = (e.message ?: "") + " " + (e.cause?.message ?: "")
+                            if (text.contains("refused", ignoreCase = true)) "refused" else "timeout"
+                        } catch (e: SocketTimeoutException) {
+                            "timeout"
+                        } catch (e: Exception) {
+                            "timeout"
+                        }
+                    }
+                    val state = when {
+                        portStates.values.contains("connected") -> "connected"
+                        portStates.values.contains("refused") -> "refused"
+                        else -> "timeout"
+                    }
+                    Triple(ip, state, portStates)
+                }
+            }.awaitAll()
+            val duration = System.currentTimeMillis() - started
+            val arr = JSArray()
+            for ((ip, state, portStates) in probed) {
+                if (state == "timeout") continue
+                val portsObj = JSObject()
+                for ((port, portState) in portStates) portsObj.put(port.toString(), portState)
+                arr.put(JSObject().put("ip", ip).put("state", state).put("ports", portsObj))
+                Log.i(TAG, "trialConnectSweep responder: $ip $state $portStates")
+            }
+            Log.i(TAG, "trialConnectSweep: own=$ownIp source=${own.source} probed=${hosts.size} in ${duration}ms")
+            call.resolve(JSObject().put("result", "ok")
+                .put("ownApAddress", ownIp).put("subnet", "$prefix.0/24").put("source", own.source)
+                .put("candidates", JSArray(own.candidates))
+                .put("sweepDurationMs", duration)
+                .put("responders", arr)
+                .put("probedCount", hosts.size))
+        }
+    }
+
+    // ---- S4c: NETLINK_ROUTE neighbour dump ----
+
+    private fun reflectiveNetlinkAddress(): SocketAddress {
+        val names = listOf("android.system.NetlinkSocketAddress", "android.net.NetlinkSocketAddress")
+        var lastError: Exception? = null
+        for (name in names) {
+            try {
+                val cls = Class.forName(name)
+                val ctor = cls.getConstructor(Int::class.javaPrimitiveType!!, Int::class.javaPrimitiveType!!)
+                return ctor.newInstance(0, 0) as SocketAddress
+            } catch (e: Exception) {
+                lastError = e
+            }
+        }
+        throw IllegalStateException(
+            "NetlinkSocketAddress not constructible by reflection: ${exactError(lastError ?: IllegalStateException("unknown"))}"
+        )
+    }
+
+    private fun nudStateName(state: Int): String = when (state) {
+        0x01 -> "incomplete"
+        0x02 -> "reachable"
+        0x04 -> "stale"
+        0x08 -> "delay"
+        0x10 -> "probe"
+        0x20 -> "failed"
+        0x40 -> "noarp"
+        0x80 -> "permanent"
+        else -> "state_$state"
+    }
+
+    @PluginMethod
+    fun trialNeighNetlink(call: PluginCall) {
+        val own = deriveOwnApAddress()
+        val ifaceName = own.source.removePrefix("linkProperties:")
+            .takeIf { own.source.startsWith("linkProperties:") }
+        val ifIndexByName = runCatching {
+            NetworkInterface.getNetworkInterfaces()?.toList()
+                ?.associate { iface -> iface.index to iface.name } ?: emptyMap()
+        }.getOrDefault(emptyMap())
+        val targetIndex = ifIndexByName.entries.firstOrNull { it.value == ifaceName }?.key ?: 0
+        val filteredTo = if (targetIndex != 0) (ifaceName ?: "ifindex=$targetIndex") else "all_interfaces"
+
+        var fd: FileDescriptor? = null
+        val result: JSObject = try {
+            val socketFd = Os.socket(OsConstants.AF_NETLINK, OsConstants.SOCK_RAW, OsConstants.NETLINK_ROUTE)
+            fd = socketFd
+            runCatching {
+                Os.setsockoptTimeval(
+                    socketFd, OsConstants.SOL_SOCKET, OsConstants.SO_RCVTIMEO,
+                    StructTimeval.fromMillis(3000)
+                )
+            }.onFailure { e -> Log.w(TAG, "setsockopt SO_RCVTIMEO failed: ${exactError(e)}") }
+            val sockaddr = reflectiveNetlinkAddress()
+            Os.bind(socketFd, sockaddr)
+            Log.i(TAG, "trialNeighNetlink: socket bound, requesting RTM_GETNEIGH filteredTo=$filteredTo index=$targetIndex")
+
+            // nlmsghdr (16) + ndmsg (12): RTM_GETNEIGH=30, flags NLM_F_REQUEST|NLM_F_DUMP=0x301.
+            val request = ByteBuffer.allocate(28).order(ByteOrder.nativeOrder())
+            request.putInt(28)
+            request.putShort(30)
+            request.putShort(0x301)
+            request.putInt(1)
+            request.putInt(0)
+            request.put(OsConstants.AF_INET.toByte()) // ndm_family
+            request.put(0) // ndm_pad1
+            request.putShort(0) // ndm_pad2
+            request.putInt(targetIndex) // ndm_ifindex (0 = all interfaces)
+            request.putShort(0) // ndm_state
+            request.putShort(0) // ndm_flags
+            request.put(0) // ndm_type
+            request.put(0) // ndm_pad3
+            request.flip()
+            Os.sendto(socketFd, request.array(), 0, request.remaining(), 0, sockaddr)
+
+            val entries = mutableListOf<JSObject>()
+            var rawMessages = 0
+            var done = false
+            var iterations = 0
+            val deadline = System.currentTimeMillis() + 4000
+            val buffer = ByteBuffer.allocate(65536)
+            while (!done && iterations < 32 && System.currentTimeMillis() < deadline) {
+                iterations++
+                buffer.clear()
+                val n = Os.recvfrom(socketFd, buffer, 0, null)
+                if (n <= 0) break
+                val data = buffer.array()
+                var offset = 0
+                while (offset + 16 <= n) {
+                    val view = ByteBuffer.wrap(data, offset, n - offset).order(ByteOrder.nativeOrder())
+                    val msgLen = view.getInt(0)
+                    val msgType = view.getShort(4).toInt()
+                    if (msgLen < 16) break
+                    rawMessages++
+                    when (msgType) {
+                        2 -> { // NLMSG_ERROR: payload is nlmsgerr { int error; ... }
+                            val errno = if (msgLen >= 20) view.getInt(16) else -1
+                            Log.w(TAG, "trialNeighNetlink NLMSG_ERROR errno=$errno")
+                            done = true
+                        }
+                        3 -> done = true // NLMSG_DONE
+                        30 -> { // RTM_NEWNEIGH: ndmsg at +16, attributes at +28
+                            val ifIndex = view.getInt(16 + 4)
+                            val state = view.get(16 + 8).toInt() and 0xff
+                            var ip: String? = null
+                            var mac: String? = null
+                            var attrIndex = ifIndex
+                            var aoff = 16 + 12
+                            val msgEnd = minOf(offset + msgLen, n)
+                            while (aoff + 4 <= msgEnd - offset) {
+                                val rtaLen = view.getShort(aoff).toInt() and 0xffff
+                                val rtaType = view.getShort(aoff + 2).toInt() and 0xffff
+                                if (rtaLen < 4) break
+                                val payloadLen = rtaLen - 4
+                                when (rtaType) {
+                                    1 -> if (payloadLen >= 4) { // NDA_DST
+                                        ip = (0..3).joinToString(".") {
+                                            (view.get(aoff + 4 + it).toInt() and 0xff).toString()
+                                        }
+                                    }
+                                    2 -> if (payloadLen >= 6) { // NDA_LLADDR
+                                        mac = (0 until 6).joinToString(":") {
+                                            "%02x".format(view.get(aoff + 4 + it).toInt() and 0xff)
+                                        }
+                                    }
+                                    3 -> if (payloadLen >= 4) attrIndex = view.getInt(aoff + 4) // NDA_IFINDEX
+                                }
+                                aoff += (rtaLen + 3) and -4
+                            }
+                            if (ip != null) {
+                                val iface = ifIndexByName[attrIndex] ?: "ifindex=$attrIndex"
+                                entries.add(
+                                    JSObject().put("ip", ip)
+                                        .put("mac", mac ?: "unknown")
+                                        .put("interface", iface)
+                                        .put("state", nudStateName(state))
+                                )
+                                Log.i(TAG, "trialNeighNetlink entry: $ip ${mac ?: "unknown"} on $iface ${nudStateName(state)}")
+                            }
+                        }
+                        else -> Log.i(TAG, "trialNeighNetlink skipping msgType=$msgType len=$msgLen")
+                    }
+                    offset += (msgLen + 3) and -4
+                }
+            }
+            JSObject().put("result", "ok")
+                .put("entries", JSArray(entries))
+                .put("count", entries.size)
+                .put("rawCount", rawMessages)
+                .put("filteredTo", filteredTo)
+                .put("interfaceIndex", targetIndex)
+        } catch (e: ErrnoException) {
+            val msg = exactError(e) + " errno=" + e.errno
+            Log.w(TAG, "trialNeighNetlink refused: $msg")
+            JSObject().put("result", "refused").put("error", msg)
+                .put("entries", JSArray()).put("count", 0).put("rawCount", 0)
+                .put("filteredTo", filteredTo).put("interfaceIndex", targetIndex)
+        } catch (e: Exception) {
+            val msg = exactError(e)
+            Log.w(TAG, "trialNeighNetlink refused: $msg")
+            JSObject().put("result", "refused").put("error", msg)
+                .put("entries", JSArray()).put("count", 0).put("rawCount", 0)
+                .put("filteredTo", filteredTo).put("interfaceIndex", targetIndex)
+        } finally {
+            fd?.let { runCatching { Os.close(it) } }
+            fd = null
+        }
+        call.resolve(result)
     }
 
     // ---- S5: disconnect reflection list + gated attempt ----

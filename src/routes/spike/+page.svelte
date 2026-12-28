@@ -55,6 +55,12 @@
 <p>
 	<button onclick={() => run('trialArpRead', () => Spike.trialArpRead())}>S3 read ARP</button>
 	<button onclick={() => run('trialSweep', () => Spike.trialSweep())}>S4 sweep /24</button>
+	<button onclick={() => run('trialConnectSweep', () => Spike.trialConnectSweep())}>
+		Connect sweep
+	</button>
+	<button onclick={() => run('trialNeighNetlink', () => Spike.trialNeighNetlink())}>
+		Netlink neighbours
+	</button>
 </p>
 <p>
 	<button onclick={() => run('trialDisconnectList', () => Spike.trialDisconnectList())}>

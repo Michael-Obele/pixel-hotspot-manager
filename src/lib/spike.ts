@@ -44,6 +44,42 @@ export interface SweepResult {
 	error?: string;
 }
 
+export interface ConnectSweepResponder {
+	ip: string;
+	state: 'connected' | 'refused' | 'timeout' | string;
+	/** Port number (443/80/53) to per-port state: connected | refused | timeout. */
+	ports: { [port: number]: string };
+}
+
+export interface ConnectSweepResult {
+	result: string;
+	ownApAddress?: string;
+	subnet?: string;
+	source?: string;
+	candidates?: string[];
+	sweepDurationMs?: number;
+	responders: ConnectSweepResponder[];
+	probedCount: number;
+	error?: string;
+}
+
+export interface NeighEntry {
+	ip: string;
+	mac: string;
+	interface: string;
+	state: string;
+}
+
+export interface NeighResult {
+	result: string;
+	entries: NeighEntry[];
+	count: number;
+	rawCount: number;
+	filteredTo: string;
+	interfaceIndex: number;
+	error?: string;
+}
+
 export interface DisconnectMethodInfo {
 	name: string;
 	parameters: string[];
@@ -90,6 +126,8 @@ export interface SpikePlugin {
 	trialSoftApUnregister(): Promise<RegisteredResult>;
 	trialArpRead(): Promise<ArpResult>;
 	trialSweep(): Promise<SweepResult>;
+	trialConnectSweep(): Promise<ConnectSweepResult>;
+	trialNeighNetlink(): Promise<NeighResult>;
 	trialDisconnectList(): Promise<DisconnectListResult>;
 	trialDisconnect(options: { mac: string }): Promise<DisconnectResult>;
 	trialWatchStart(): Promise<WatchResult>;
