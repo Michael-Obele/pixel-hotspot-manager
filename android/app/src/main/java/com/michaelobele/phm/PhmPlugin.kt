@@ -323,7 +323,17 @@ class PhmPlugin : Plugin() {
                 try {
                     persistJournalLocked()
                 } catch (e: Exception) {
+                    // Hold the cursor: returning these entries now would let TS
+                    // advance past seqs that a process death before the next
+                    // successful persist could reissue on reload. Entries stay
+                    // in memory and drain retries while persist keeps failing.
                     Log.w(TAG, "journal persist after merge failed: ${exactError(e)}")
+                    call.resolve(
+                        JSObject().put("entries", JSArray()).put("cursor", since)
+                            .put("degradedReason", "service_unavailable")
+                            .put("error", exactError(e))
+                    )
+                    return
                 }
                 val out = JSObject()
                 val arr = JSArray()
