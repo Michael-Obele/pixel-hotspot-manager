@@ -1,11 +1,9 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
-	import { goto } from '$app/navigation';
-	import { LocalNotifications, type PermissionStatus } from '@capacitor/local-notifications';
-	import { Button, IconButton, Snackbar, Switch } from 'material/svelte';
+		import { LocalNotifications, type PermissionStatus } from '@capacitor/local-notifications';
+	import { Button, Snackbar, Switch } from 'material/svelte';
 	import { Phm, syncWatchConfig } from '#lib/phm.js';
 	import { getSettings, updateSettings, type SettingsRecord } from '#lib/stores.js';
-	import { ICON_PATHS } from '#lib/icons.js';
 
 	let settings = $state<SettingsRecord | null>(null);
 	let notifStatus = $state<PermissionStatus | null>(null);
@@ -78,14 +76,6 @@
 </script>
 
 <main>
-	<header>
-		<IconButton aria-label="Back to devices" onclick={() => goto('/')}>
-			<svg width="24" height="24" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true" focusable="false">
-				<path d={ICON_PATHS.arrowBack} />
-			</svg>
-		</IconButton>
-		<h1>Settings</h1>
-	</header>
 
 	<section aria-label="Notifications">
 		<h2>Notifications</h2>
@@ -139,15 +129,6 @@
 		display: flex;
 		flex-direction: column;
 		gap: 24px;
-	}
-	header {
-		display: flex;
-		align-items: center;
-		gap: 8px;
-	}
-	h1 {
-		font-size: 22px;
-		font-weight: 500;
 	}
 	h2 {
 		font-size: 16px;

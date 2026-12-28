@@ -1,7 +1,7 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
 	import { goto } from '$app/navigation';
-	import { Button, Card, IconButton, List, ListItem, Progress } from 'material/svelte';
+	import { Button, Card, List, ListItem, Progress } from 'material/svelte';
 	import type { PluginListenerHandle } from '@capacitor/core';
 	import {
 		Phm,
@@ -20,8 +20,8 @@
 		type SettingsRecord
 	} from '#lib/stores.js';
 	import { vendorForMac } from '#lib/oui.js';
-	import { ICON_PATHS } from '#lib/icons.js';
 	import { rowKeydown } from '#lib/rows.js';
+	import { refreshSignal, setPresence } from '#lib/presence.svelte.js';
 
 	let loading = $state(true);
 	let probing = $state(false);
@@ -158,9 +158,11 @@
 			degradedReason = probe.degradedReason ?? caps.degradedReason ?? state.degradedReason;
 			if (!probe.degradedReason) {
 				currentClients = probe.clients;
+				setPresence(probe.clients.map((c) => c.fingerprint));
 				await upsertSeenClients(probe.clients, undefined, await fetchBlockedSet());
 			} else {
 				currentClients = [];
+				setPresence([]);
 			}
 			await reconcileJournal();
 		} catch (e) {
@@ -184,9 +186,11 @@
 			degradedReason = probe.degradedReason ?? state.degradedReason;
 			if (!probe.degradedReason) {
 				currentClients = probe.clients;
+				setPresence(probe.clients.map((c) => c.fingerprint));
 				await upsertSeenClients(probe.clients, undefined, await fetchBlockedSet());
 			} else {
 				currentClients = [];
+				setPresence([]);
 			}
 		} catch (e) {
 			console.warn('poll failed', e);
@@ -205,6 +209,15 @@
 			console.warn('openHotspotSettings failed', e);
 		}
 	}
+
+	let lastRefreshSignal = 0;
+	$effect(() => {
+		if (refreshSignal.count !== lastRefreshSignal) {
+			const isFirst = lastRefreshSignal === 0 && refreshSignal.count === 0;
+			lastRefreshSignal = refreshSignal.count;
+			if (!isFirst && refreshSignal.count > 0) void refreshAll(true);
+		}
+	});
 
 	onMount(() => {
 		let pollTimer: ReturnType<typeof setInterval> | undefined;
@@ -253,57 +266,6 @@
 </script>
 
 <main>
-	<header>
-		<h1>Pixel Hotspot Manager</h1>
-		<IconButton aria-label="Open Doctor" onclick={() => goto('/doctor')}>
-			<svg
-				width="24"
-				height="24"
-				viewBox="0 0 24 24"
-				fill="currentColor"
-				aria-hidden="true"
-				focusable="false"
-			>
-				<path d={ICON_PATHS.info} />
-			</svg>
-		</IconButton>
-		<IconButton aria-label="Open History" onclick={() => goto('/history')}>
-			<svg
-				width="24"
-				height="24"
-				viewBox="0 0 24 24"
-				fill="currentColor"
-				aria-hidden="true"
-				focusable="false"
-			>
-				<path d={ICON_PATHS.history} />
-			</svg>
-		</IconButton>
-		<IconButton aria-label="Open Settings" onclick={() => goto('/settings')}>
-			<svg
-				width="24"
-				height="24"
-				viewBox="0 0 24 24"
-				fill="currentColor"
-				aria-hidden="true"
-				focusable="false"
-			>
-				<path d={ICON_PATHS.settings} />
-			</svg>
-		</IconButton>
-		<IconButton aria-label="Refresh devices" onclick={() => refreshAll(true)}>
-			<svg
-				width="24"
-				height="24"
-				viewBox="0 0 24 24"
-				fill="currentColor"
-				aria-hidden="true"
-				focusable="false"
-			>
-				<path d={ICON_PATHS.refresh} />
-			</svg>
-		</IconButton>
-	</header>
 
 	{#if probing}
 		<Progress indeterminate aria-label="Probing hotspot clients" />
@@ -401,16 +363,6 @@
 		display: flex;
 		flex-direction: column;
 		gap: 16px;
-	}
-	header {
-		display: flex;
-		align-items: center;
-		justify-content: space-between;
-		gap: 16px;
-	}
-	h1 {
-		font-size: 22px;
-		font-weight: 500;
 	}
 	h2 {
 		font-size: 16px;

@@ -1,8 +1,7 @@
 <script lang="ts">
 	import { goto } from '$app/navigation';
-	import { Button, IconButton, List, ListItem } from 'material/svelte';
+	import { Chip, List, ListItem } from 'material/svelte';
 	import { db, type DeviceRecord, type SessionRecord } from '#lib/stores.js';
-	import { ICON_PATHS } from '#lib/icons.js';
 	import { rowKeydown } from '#lib/rows.js';
 
 	let selected = $state<string>('all');
@@ -62,24 +61,17 @@
 </script>
 
 <main>
-	<header>
-		<IconButton aria-label="Back to devices" onclick={() => goto('/')}>
-			<svg width="24" height="24" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true" focusable="false">
-				<path d={ICON_PATHS.arrowBack} />
-			</svg>
-		</IconButton>
-		<h1>History</h1>
-	</header>
 
 	<div class="filters" role="group" aria-label="Filter by device">
-		<Button disabled={selected === 'all'} onclick={() => (selected = 'all')}>All</Button>
+		<Chip value="all" selected={selected === 'all'} onclick={() => (selected = 'all')}>All</Chip>
 		{#each devices as device (device.fingerprint)}
-			<Button
-				disabled={selected === device.fingerprint}
+			<Chip
+				value={device.fingerprint}
+				selected={selected === device.fingerprint}
 				onclick={() => (selected = device.fingerprint)}
 			>
 				{deviceLabel(device.fingerprint)}
-			</Button>
+			</Chip>
 		{/each}
 	</div>
 
@@ -115,15 +107,6 @@
 		display: flex;
 		flex-direction: column;
 		gap: 16px;
-	}
-	header {
-		display: flex;
-		align-items: center;
-		gap: 8px;
-	}
-	h1 {
-		font-size: 22px;
-		font-weight: 500;
 	}
 	.filters {
 		display: flex;

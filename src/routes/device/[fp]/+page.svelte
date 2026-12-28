@@ -3,7 +3,7 @@
 	import { goto } from '$app/navigation';
 	import { page } from '$app/state';
 	import * as v from 'valibot';
-	import { Button, Card, Dialog, IconButton, List, ListItem, Snackbar, TextField } from 'material/svelte';
+	import { Button, Card, Dialog, List, ListItem, Snackbar, TextField } from 'material/svelte';
 	import { Phm, PhmValidated, syncWatchConfig, type PhmClient } from '#lib/phm.js';
 	import {
 		db,
@@ -15,7 +15,6 @@
 		type DeviceRecord,
 		type SessionRecord
 	} from '#lib/stores.js';
-	import { ICON_PATHS } from '#lib/icons.js';
 
 	const fp = decodeURIComponent(page.params.fp ?? '');
 
@@ -213,14 +212,7 @@
 </script>
 
 <main>
-	<header>
-		<IconButton aria-label="Back to devices" onclick={() => goto('/')}>
-			<svg width="24" height="24" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true" focusable="false">
-				<path d={ICON_PATHS.arrowBack} />
-			</svg>
-		</IconButton>
-		<h1>{title}</h1>
-	</header>
+	<h1 class="device-title">{title}</h1>
 
 	{#if !device}
 		{#if loaded}
@@ -348,11 +340,6 @@
 		flex-direction: column;
 		gap: 20px;
 	}
-	header {
-		display: flex;
-		align-items: center;
-		gap: 8px;
-	}
 	h1 {
 		font-size: 22px;
 		font-weight: 500;
@@ -364,6 +351,10 @@
 	}
 	.subtle {
 		color: var(--mtrl-sys-color-on-surface-variant);
+	}
+	.device-title {
+		font-size: 22px;
+		font-weight: 500;
 	}
 	.banner-body {
 		padding: 16px;

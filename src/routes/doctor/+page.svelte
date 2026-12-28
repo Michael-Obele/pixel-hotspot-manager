@@ -1,11 +1,11 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
-	import { goto } from '$app/navigation';
-	import { Button, Card, Dialog, IconButton, List, ListItem, Snackbar } from 'material/svelte';
+		import { Button, Card, Dialog, List, ListItem, Slider, Snackbar } from 'material/svelte';
+	import SegmentedButton from 'material/svelte/segmented-button';
+	import Segment from 'material/svelte/segment';
 	import { Phm, PhmValidated, syncWatchConfig, type PhmCapabilities, type PhmHotspotState } from '#lib/phm.js';
 	import { clearHistory, getSettings, updateSettings, type SettingsRecord } from '#lib/stores.js';
 	import { applyTheme } from '#lib/theme.js';
-	import { ICON_PATHS } from '#lib/icons.js';
 
 	let capabilities = $state<PhmCapabilities | null>(null);
 	let hotspot = $state<PhmHotspotState | null>(null);
@@ -14,6 +14,8 @@
 	let settings = $state<SettingsRecord | null>(null);
 	let clearOpen = $state(false);
 	let storeError = $state<string | null>(null);
+	const INTERVALS = [3, 5, 10, 30] as const;
+	let sliderIndex = $state(1);
 	let snackbarOpen = $state(false);
 	let snackbarMessage = $state('');
 
@@ -123,6 +125,8 @@
 		(async () => {
 			try {
 				settings = await getSettings();
+				const idx = INTERVALS.indexOf(settings.probeIntervalSeconds as (typeof INTERVALS)[number]);
+				sliderIndex = idx >= 0 ? idx : 1;
 			} catch (e) {
 				storeError = e instanceof Error ? e.message : String(e);
 			}
@@ -132,14 +136,6 @@
 </script>
 
 <main>
-	<header>
-		<IconButton aria-label="Back to devices" onclick={() => goto('/')}>
-			<svg width="24" height="24" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true" focusable="false">
-				<path d={ICON_PATHS.arrowBack} />
-			</svg>
-		</IconButton>
-		<h1>Doctor</h1>
-	</header>
 
 	{#if storeError}
 		<Card>
@@ -223,19 +219,31 @@
 	<section aria-label="Display settings">
 		<h2>Display &amp; polling</h2>
 		<p class="subtle">Theme</p>
-		<div class="row" role="group" aria-label="Theme mode">
-			<Button disabled={settings?.themeMode === 'system'} onclick={() => setTheme('system')}>System</Button>
-			<Button disabled={settings?.themeMode === 'light'} onclick={() => setTheme('light')}>Light</Button>
-			<Button disabled={settings?.themeMode === 'dark'} onclick={() => setTheme('dark')}>Dark</Button>
-		</div>
-		<p class="subtle">Probe interval</p>
-		<div class="row" role="group" aria-label="Probe interval seconds">
-			{#each [3, 5, 10, 30] as seconds}
-				<Button disabled={settings?.probeIntervalSeconds === seconds} onclick={() => setIntervalSeconds(seconds)}>
-					{seconds}s
-				</Button>
-			{/each}
-		</div>
+		<SegmentedButton
+			value={settings?.themeMode ?? 'system'}
+			aria-label="Theme mode"
+			onchange={(e) => {
+				const value = (e as CustomEvent<{ value: string | null }>).detail?.value;
+				if (value === 'system' || value === 'light' || value === 'dark') void setTheme(value);
+			}}
+		>
+			<Segment value="system">System</Segment>
+			<Segment value="light">Light</Segment>
+			<Segment value="dark">Dark</Segment>
+		</SegmentedButton>
+		<p class="subtle">Probe interval: {INTERVALS[sliderIndex]}s</p>
+		<Slider
+			min={0}
+			max={3}
+			step={1}
+			bind:value={sliderIndex}
+			aria-label="Probe interval seconds"
+			onchange={(e) => {
+				const value = (e as CustomEvent<{ value: number }>).detail?.value;
+				const seconds = INTERVALS[Math.round(value ?? sliderIndex)];
+				if (seconds !== undefined) void setIntervalSeconds(seconds);
+			}}
+		/>
 	</section>
 
 	<section aria-label="Danger zone">
@@ -266,15 +274,6 @@
 		display: flex;
 		flex-direction: column;
 		gap: 20px;
-	}
-	header {
-		display: flex;
-		align-items: center;
-		gap: 8px;
-	}
-	h1 {
-		font-size: 22px;
-		font-weight: 500;
 	}
 	h2 {
 		font-size: 16px;
