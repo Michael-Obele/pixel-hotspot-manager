@@ -522,6 +522,33 @@ public class PhmUserService extends IPhmUserService.Stub {
         JSONObject out = baseResult("ok");
         try {
             out.put("callbackLive", watching && firstCallbackDelivered);
+            // AP on/off source of truth independent of callback delivery:
+            // isWifiApEnabled is not in the public stub (javap-verified against
+            // android-37), so it is invoked reflectively on the WifiManager.
+            Boolean apEnabled = null;
+            String apEnabledError = null;
+            try {
+                Object wm = wifiManagerInstance();
+                if (wm == null) throw new IllegalStateException("WifiManager unavailable (no context)");
+                Method m = null;
+                for (Method candidate : allMethodsDedup(wm.getClass())) {
+                    if (candidate.getName().equals("isWifiApEnabled") && candidate.getParameterCount() == 0) {
+                        m = candidate;
+                        break;
+                    }
+                }
+                if (m == null) throw new NoSuchMethodException("isWifiApEnabled() not found on " + wm.getClass().getName());
+                m.setAccessible(true);
+                Object enabled = m.invoke(wm);
+                apEnabled = enabled instanceof Boolean ? (Boolean) enabled : null;
+                if (apEnabled == null) {
+                    apEnabledError = "isWifiApEnabled returned non-boolean: " + enabled;
+                }
+            } catch (Exception e) {
+                apEnabledError = exactError(e);
+            }
+            out.put("apEnabled", apEnabled == null ? JSONObject.NULL : apEnabled);
+            if (apEnabledError != null) out.put("apEnabledError", apEnabledError);
             JSONArray clients = new JSONArray();
             for (String[] pair : latestClients) {
                 JSONObject c = new JSONObject();

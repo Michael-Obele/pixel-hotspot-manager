@@ -642,14 +642,24 @@ class PhmPlugin : Plugin() {
             val ssid = info?.optString("ssid", "") ?: ""
             // WifiManager AP state values: DISABLED=10, ENABLED=12 (framework-stable).
             val apState = (snapshot.opt("stateChanged") as? JSONObject)?.optInt("state", -1) ?: -1
+            // Precedence: numeric callback state, else service apEnabled
+            // (reflective isWifiApEnabled — callbacks may cease when AP stops),
+            // else SSID/callbackLive heuristics.
+            val apEnabledState: String? = when {
+                snapshot.has("apEnabled") && !snapshot.isNull("apEnabled") ->
+                    if (snapshot.optBoolean("apEnabled")) "on" else "off"
+                else -> null
+            }
             val state = when {
                 apState == 10 -> "off"
                 apState == 12 -> "on"
+                apEnabledState != null -> apEnabledState
                 info != null && ssid.isNotEmpty() -> "on"
                 callbackLive -> "on"
                 else -> "unknown"
             }
-            Triple(state, info, count)
+            // Off: no stale config display values, count forced to 0.
+            Triple(state, if (state == "off") null else info, if (state == "off") 0 else count)
         } catch (e: Exception) {
             Log.w(TAG, "snapshotHotspotFields failed: ${exactError(e)}")
             Triple("unknown", null, 0)
@@ -709,11 +719,21 @@ class PhmPlugin : Plugin() {
                         } else if (callbackLive) {
                             hotspotState = "on"
                         }
-                        // Same numeric AP-state mapping as getHotspotState:
-                        // a persisted SSID must not read "on" while the AP is off.
+                        // Same precedence as getHotspotState: numeric AP state,
+                        // else service apEnabled, else SSID/callbackLive. A
+                        // persisted SSID must not read "on" while the AP is off.
                         val apState = (snapshot.opt("stateChanged") as? JSONObject)?.optInt("state", -1) ?: -1
                         if (apState == 10) hotspotState = "off"
                         else if (apState == 12) hotspotState = "on"
+                        else if (snapshot.has("apEnabled") && !snapshot.isNull("apEnabled")) {
+                            hotspotState = if (snapshot.optBoolean("apEnabled")) "on" else "off"
+                        }
+                        if (hotspotState == "off") {
+                            ssid = null
+                            band = null
+                            frequencyMhz = null
+                            frequencySource = "none"
+                        }
                         val arpJson = JSONObject(service.arpCat())
                         arpReadable = arpJson.optString("result") == "ok"
                     } catch (e: Exception) {

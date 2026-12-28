@@ -289,17 +289,24 @@
 		<Progress indeterminate aria-label="Probing hotspot clients" />
 	{/if}
 
-	<Card>
-		<div class="card-body">
-			<p class="status">{statusLine}</p>
-			<p class="subtle">
-				{connected.length} device{connected.length === 1 ? '' : 's'} connected
-			</p>
-			{#if hotspot?.state === 'off'}
+	{#if hotspot?.state === 'off'}
+		<Card>
+			<div class="card-body">
+				<p class="status">Hotspot is off</p>
+				<p class="subtle">Turn the hotspot on in system settings to see connected devices.</p>
 				<Button onclick={() => openHotspotSettings()}>Open Wi-Fi hotspot settings</Button>
-			{/if}
-		</div>
-	</Card>
+			</div>
+		</Card>
+	{:else}
+		<Card>
+			<div class="card-body">
+				<p class="status">{statusLine}</p>
+				<p class="subtle">
+					{connected.length} device{connected.length === 1 ? '' : 's'} connected
+				</p>
+			</div>
+		</Card>
+	{/if}
 
 	{#if storeError}
 		<Card>
