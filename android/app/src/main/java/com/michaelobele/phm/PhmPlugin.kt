@@ -1,0 +1,656 @@
+package com.michaelobele.phm
+
+import android.content.ComponentName
+import android.content.Context
+import android.content.ServiceConnection
+import android.content.pm.PackageManager
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
+import android.net.wifi.WifiManager
+import android.os.Build
+import android.os.IBinder
+import android.util.Log
+import com.getcapacitor.JSArray
+import com.getcapacitor.JSObject
+import com.getcapacitor.Plugin
+import com.getcapacitor.PluginCall
+import com.getcapacitor.PluginMethod
+import com.getcapacitor.annotation.CapacitorPlugin
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import org.json.JSONObject
+import rikka.shizuku.Shizuku
+import java.net.Inet4Address
+import java.time.Instant
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+
+/**
+ * Product bridge (M2a). All privileged work happens in the Shizuku
+ * user service (shell uid); this plugin binds it lazily, merges its
+ * SoftApCallback snapshot with service ARP reads, and degrades to
+ * named-reason empty shapes when Shizuku is unavailable. Never throws
+ * past the bridge except by resolving invalid_argument shapes.
+ */
+@CapacitorPlugin(name = "Phm")
+class PhmPlugin : Plugin() {
+
+    companion object {
+        private const val TAG = "PhmPlugin"
+        private val MAC_REGEX = Regex("^([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}$")
+    }
+
+    private var phmService: IPhmUserService? = null
+    private var phmBindRequested = false
+
+    @Volatile
+    private var phmBindLatch = CountDownLatch(1)
+
+    private fun resetBindState() {
+        synchronized(this) {
+            phmService = null
+            phmBindRequested = false
+            phmBindLatch = CountDownLatch(1)
+        }
+    }
+
+    private val phmConnection = object : ServiceConnection {
+        override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
+            phmService = if (binder == null) null else IPhmUserService.Stub.asInterface(binder)
+            Log.i(TAG, "Phm user service connected: $name binder=${binder != null}")
+            phmBindLatch.countDown()
+        }
+
+        override fun onServiceDisconnected(name: ComponentName?) {
+            Log.w(TAG, "Phm user service disconnected: $name")
+            resetBindState()
+        }
+    }
+
+    private fun exactError(e: Throwable): String {
+        val cause = if (e is java.lang.reflect.InvocationTargetException) e.targetException ?: e else e
+        return cause.javaClass.name + ": " + (cause.message ?: "(no message)")
+    }
+
+    /**
+     * Returns (outcome, service). Outcome is one of the spike-bridge strings
+     * "shizuku_not_running" / "permission_requested" (with requestPermission(0)
+     * fired exactly once for this call), or "refused: ...". Null outcome = bound.
+     */
+    private fun awaitService(timeoutMs: Long = 10_000): Pair<String?, IPhmUserService?> {
+        try {
+            if (!Shizuku.pingBinder()) return "shizuku_not_running" to null
+            if (Shizuku.checkSelfPermission() != PackageManager.PERMISSION_GRANTED) {
+                Shizuku.requestPermission(0)
+                return "permission_requested" to null
+            }
+            phmService?.let { if (it.asBinder().pingBinder()) return null to it }
+            val args = Shizuku.UserServiceArgs(
+                ComponentName(context.packageName, PhmUserService::class.java.name)
+            ).daemon(false).processNameSuffix("phm-service").debuggable(true).version(1)
+            synchronized(this) {
+                if (!phmBindRequested) {
+                    phmBindRequested = true
+                    Shizuku.bindUserService(args, phmConnection)
+                }
+            }
+            val connected = phmBindLatch.await(timeoutMs, TimeUnit.MILLISECONDS)
+            val svc = phmService
+            if (connected && svc != null) return null to svc
+            resetBindState()
+            return "refused: Phm user service bind timed out after ${timeoutMs}ms" to null
+        } catch (e: Exception) {
+            resetBindState()
+            return "refused: " + exactError(e) to null
+        }
+    }
+
+    private fun shizukuRunningSafe(): Boolean =
+        runCatching { Shizuku.pingBinder() }.getOrDefault(false)
+
+    private fun shizukuGrantedSafe(): Boolean =
+        runCatching {
+            Shizuku.pingBinder() && Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED
+        }.getOrDefault(false)
+
+    private fun jsFromJson(json: String): JSObject {
+        val parsed = JSONObject(json)
+        val out = JSObject()
+        for (key in parsed.keys()) out.put(key, parsed.get(key))
+        return out
+    }
+
+    private fun degradedObject(outcome: String?): JSObject {
+        val out = JSObject()
+        if (outcome != null) out.put("degradedReason", outcome)
+        return out
+    }
+
+    private fun fingerprintFor(mac: String): String = mac.lowercase()
+
+    private fun iso(ms: Long): String = Instant.ofEpochMilli(ms).toString()
+
+    // ---- own SoftAP address derivation (app-uid LinkProperties, spike-proven) ----
+
+    private fun deriveOwnApAddress(): Pair<String?, String> {
+        var best: Pair<String, Int>? = null
+        var bestSource: String? = null
+        try {
+            val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            if (cm != null) {
+                for (network in cm.allNetworks) {
+                    val lp = cm.getLinkProperties(network) ?: continue
+                    val caps = cm.getNetworkCapabilities(network)
+                    val iface = runCatching { lp.interfaceName }.getOrNull() ?: "?"
+                    val ip = lp.linkAddresses.mapNotNull { la ->
+                        (la.address as? Inet4Address)?.takeIf { !it.isLoopbackAddress() }?.hostAddress
+                    }.firstOrNull() ?: continue
+                    var score = 0
+                    val low = iface.lowercase()
+                    if (low.contains("swlan")) score += 100
+                    if (low.contains("ap")) score += 50
+                    if (low.contains("wlan")) score += 20
+                    if (caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true) score += 30
+                    if (caps?.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) == true) score -= 100
+                    if (score <= 0) continue
+                    if (best == null || score > best!!.second) {
+                        best = ip to score
+                        bestSource = "linkProperties:$iface"
+                    }
+                }
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "LinkProperties derivation failed: ${exactError(e)}")
+        }
+        if (best != null) return best!!.first to (bestSource ?: "linkProperties")
+        try {
+            val wm = context.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+            val dhcpGetter = wm?.javaClass?.methods?.firstOrNull { it.name == "getDhcpInfo" }
+            val dhcp = dhcpGetter?.invoke(wm)
+            val gatewayField = dhcp?.javaClass?.getDeclaredField("gateway")
+            if (gatewayField != null) {
+                gatewayField.isAccessible = true
+                val v = gatewayField.getInt(dhcp)
+                val ip = "${v and 0xff}.${(v shr 8) and 0xff}.${(v shr 16) and 0xff}.${(v shr 24) and 0xff}"
+                if (!ip.startsWith("0.")) return ip to "dhcpGateway"
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "DHCP gateway derivation failed: ${exactError(e)}")
+        }
+        return null to "subnet_unknown"
+    }
+
+    // ---- discovery merge state ----
+
+    private class ClientState(
+        val mac: String,
+        var ip: String?,
+        var hostname: String,
+        val firstSeenMs: Long,
+        var lastSeenMs: Long,
+        var confirmed: Boolean,
+        var misses: Int = 0
+    )
+
+    private val cycleLock = Object()
+    private val clientStates = linkedMapOf<String, ClientState>()
+    private val blockedMacs = mutableSetOf<String>()
+    private val hostnameCache = mutableMapOf<String, String>()
+
+    private fun clientToJS(st: ClientState): JSObject =
+        JSObject()
+            .put("fingerprint", fingerprintFor(st.mac))
+            .put("mac", st.mac)
+            .put("ip", st.ip ?: JSONObject.NULL)
+            .put("hostname", st.hostname)
+            .put("firstSeenAt", iso(st.firstSeenMs))
+            .put("lastSeenAt", iso(st.lastSeenMs))
+            .put("confirmed", st.confirmed)
+
+    private fun parseArpOutput(output: String): LinkedHashMap<String, String> {
+        val byMac = linkedMapOf<String, String>()
+        for (line in output.lineSequence().drop(1)) {
+            val t = line.trim().split(Regex("\\s+"))
+            if (t.size < 6) continue
+            val mac = t[3].lowercase()
+            if (mac == "00:00:00:00:00:00" || t[2] == "0x0") continue
+            byMac[mac] = t[0]
+        }
+        return byMac
+    }
+
+    private fun resolveHostname(service: IPhmUserService, ip: String?, current: String): String {
+        if (ip == null) return current
+        hostnameCache[ip]?.let { return it }
+        val hostname = try {
+            val parsed = JSONObject(service.enrich(ip))
+            parsed.optString("hostname", "")
+        } catch (e: Exception) {
+            Log.w(TAG, "enrich failed for $ip: ${exactError(e)}")
+            return current
+        }
+        hostnameCache[ip] = hostname
+        return hostname
+    }
+
+    /** One merge cycle. Caller must hold no locks. Returns clients JSON array. */
+    private fun runCycle(service: IPhmUserService): JSArray {
+        synchronized(cycleLock) {
+            val now = System.currentTimeMillis()
+            val snapshot = JSONObject(service.snapshot())
+            val snapClients = snapshot.optJSONArray("clients") ?: JSArrayRawEmpty
+            val arpByMac: Map<String, String> = try {
+                val arpJson = JSONObject(service.arpCat())
+                if (arpJson.optString("result") == "ok") parseArpOutput(arpJson.optString("output", ""))
+                else emptyMap()
+            } catch (e: Exception) {
+                Log.w(TAG, "arpCat in cycle failed: ${exactError(e)}")
+                emptyMap()
+            }
+            val seen = mutableSetOf<String>()
+            val joined = mutableListOf<ClientState>()
+            fun touch(mac: String, ip: String?, confirmed: Boolean) {
+                val st = clientStates[mac] ?: ClientState(
+                    mac = mac, ip = ip, hostname = "", firstSeenMs = now, lastSeenMs = now,
+                    confirmed = confirmed
+                ).also { clientStates[mac] = it; joined.add(it) }
+                if (ip != null) st.ip = ip
+                st.hostname = resolveHostname(service, st.ip, st.hostname)
+                st.lastSeenMs = now
+                st.confirmed = confirmed
+                st.misses = 0
+                seen.add(mac)
+            }
+            for (i in 0 until snapClients.length()) {
+                val entry = snapClients.optJSONObject(i) ?: continue
+                val mac = entry.optString("mac", "").lowercase()
+                if (!MAC_REGEX.matches(mac)) continue
+                if (blockedMacs.contains(mac)) continue
+                touch(mac, arpByMac[mac], true)
+            }
+            for ((mac, ip) in arpByMac) {
+                if (seen.contains(mac) || blockedMacs.contains(mac)) continue
+                touch(mac, ip, true)
+            }
+            val left = mutableListOf<ClientState>()
+            val it = clientStates.entries.iterator()
+            while (it.hasNext()) {
+                val (mac, st) = it.next()
+                if (seen.contains(mac)) continue
+                st.misses++
+                if (st.misses >= 2) {
+                    it.remove()
+                    left.add(st)
+                }
+            }
+            val out = JSArray()
+            for (st in clientStates.values) {
+                if (blockedMacs.contains(st.mac)) continue
+                out.put(clientToJS(st))
+            }
+            for (st in joined) {
+                if (!blockedMacs.contains(st.mac)) notifyListeners("clientJoined", clientToJS(st))
+            }
+            for (st in left) {
+                notifyListeners("clientLeft", clientToJS(st))
+            }
+            return out
+        }
+    }
+
+    private val JSArrayRawEmpty = org.json.JSONArray()
+
+    private fun snapshotHotspotFields(service: IPhmUserService): Triple<String, JSONObject?, Int> {
+        // Returns (state, softApInfo|null, clientCount)
+        return try {
+            val snapshot = JSONObject(service.snapshot())
+            val callbackLive = snapshot.optBoolean("callbackLive", false)
+            val infoRaw = snapshot.opt("softApInfo")
+            val info = infoRaw as? JSONObject
+            val clientsRaw = snapshot.optJSONArray("clients")
+            val count = clientsRaw?.length() ?: 0
+            val ssid = info?.optString("ssid", "") ?: ""
+            val state = when {
+                info != null && ssid.isNotEmpty() -> "on"
+                callbackLive -> "on"
+                else -> "unknown"
+            }
+            Triple(state, info, count)
+        } catch (e: Exception) {
+            Log.w(TAG, "snapshotHotspotFields failed: ${exactError(e)}")
+            Triple("unknown", null, 0)
+        }
+    }
+
+    @PluginMethod
+    fun getCapabilities(call: PluginCall) {
+        CoroutineScope(Dispatchers.IO).launch {
+            val started = System.currentTimeMillis()
+            val running = shizukuRunningSafe()
+            var granted = false
+            var degradedReason: String? = null
+            if (!running) {
+                degradedReason = "shizuku_not_running"
+            } else {
+                granted = runCatching {
+                    Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED
+                }.getOrDefault(false)
+                if (!granted) {
+                    runCatching { Shizuku.requestPermission(0) }
+                    degradedReason = "permission_required"
+                }
+            }
+            var serviceBound = false
+            var callbackLive = false
+            var arpReadable = false
+            var blockWritable = false
+            var maxClients: Int? = null
+            var hotspotState = "unknown"
+            var ssid: String? = null
+            var band: String? = null
+            var frequencyMhz: Int? = null
+            if (granted) {
+                val (outcome, service) = awaitService(3000)
+                if (service != null) {
+                    serviceBound = true
+                    try {
+                        val snapshot = JSONObject(service.snapshot())
+                        callbackLive = snapshot.optBoolean("callbackLive", false)
+                        val capRaw = snapshot.opt("capability")
+                        val cap = capRaw as? JSONObject
+                        val maxStr = cap?.optString("getMaxSupportedClients", "") ?: ""
+                        maxClients = maxStr.toIntOrNull()
+                        val infoRaw = snapshot.opt("softApInfo")
+                        val info = infoRaw as? JSONObject
+                        if (info != null) {
+                            val s = info.optString("ssid", "")
+                            if (s.isNotEmpty()) ssid = s
+                            band = info.optString("band", "").ifEmpty { null }
+                            frequencyMhz = info.opt("frequencyMhz") as? Int
+                            hotspotState = if (ssid != null || callbackLive) "on" else "unknown"
+                            blockWritable = true
+                        } else if (callbackLive) {
+                            hotspotState = "on"
+                        }
+                        val arpJson = JSONObject(service.arpCat())
+                        arpReadable = arpJson.optString("result") == "ok"
+                    } catch (e: Exception) {
+                        degradedReason = "service_error: " + exactError(e)
+                        Log.w(TAG, "getCapabilities service probe failed: ${exactError(e)}")
+                    }
+                } else {
+                    degradedReason = outcome
+                }
+            }
+            val (ownIp, _) = deriveOwnApAddress()
+            val subnet = ownIp?.let { it.substringBeforeLast(".") + ".0/24" }
+            val out = JSObject()
+                .put("androidVersion", Build.VERSION.RELEASE ?: "unknown")
+                .put("sdkInt", Build.VERSION.SDK_INT)
+                .put("model", "${Build.MANUFACTURER} ${Build.MODEL}".trim())
+                .put("hotspotState", hotspotState)
+                .put("shizukuRunning", running)
+                .put("shizukuGranted", granted)
+                .put("serviceBound", serviceBound)
+                .put("callbackLive", callbackLive)
+                .put("arpReadableViaService", arpReadable)
+                .put("blockWritable", blockWritable)
+                .put("hotspotSsid", ssid ?: JSONObject.NULL)
+                .put("hotspotBand", band ?: JSONObject.NULL)
+                .put("hotspotFrequencyMhz", frequencyMhz ?: JSONObject.NULL)
+                .put("maxClients", maxClients ?: JSONObject.NULL)
+                .put("subnet", subnet ?: JSONObject.NULL)
+                .put("ownApAddress", ownIp ?: JSONObject.NULL)
+                .put("degradedReason", degradedReason ?: JSONObject.NULL)
+            Log.i(TAG, "getCapabilities bound=$serviceBound degraded=$degradedReason in ${System.currentTimeMillis() - started}ms")
+            call.resolve(out)
+        }
+    }
+
+    @PluginMethod
+    fun getHotspotState(call: PluginCall) {
+        CoroutineScope(Dispatchers.IO).launch {
+            var degradedReason: String? = null
+            var state = "unknown"
+            var ssid: String? = null
+            var band: String? = null
+            var frequencyMhz: Int? = null
+            var clientCount = 0
+            val (outcome, service) = awaitService(3000)
+            if (service != null) {
+                val (snapState, info, count) = snapshotHotspotFields(service)
+                state = snapState
+                ssid = info?.optString("ssid", "")?.ifEmpty { null }
+                band = info?.optString("band", "")?.ifEmpty { null }
+                frequencyMhz = info?.opt("frequencyMhz") as? Int
+                clientCount = count
+            } else {
+                degradedReason = outcome
+                // Public-state fallback: reflective isWifiApEnabled on WifiManager.
+                try {
+                    val wm = context.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+                    val m = wm?.javaClass?.methods?.firstOrNull { it.name == "isWifiApEnabled" && it.parameterCount == 0 }
+                    val enabled = m?.invoke(wm) as? Boolean
+                    if (enabled != null) state = if (enabled) "on" else "off"
+                } catch (e: Exception) {
+                    Log.w(TAG, "isWifiApEnabled fallback failed: ${exactError(e)}")
+                }
+            }
+            val out = JSObject()
+                .put("state", state)
+                .put("ssid", ssid ?: JSONObject.NULL)
+                .put("band", band ?: JSONObject.NULL)
+                .put("frequencyMhz", frequencyMhz ?: JSONObject.NULL)
+                .put("clientCount", clientCount)
+                .put("degradedReason", degradedReason ?: JSONObject.NULL)
+            call.resolve(out)
+        }
+    }
+
+    @PluginMethod
+    fun getClients(call: PluginCall) {
+        CoroutineScope(Dispatchers.IO).launch {
+            val (outcome, service) = awaitService()
+            if (service == null) {
+                call.resolve(JSObject().put("clients", JSArray()).put("degradedReason", outcome ?: JSONObject.NULL))
+                return@launch
+            }
+            try {
+                val clients = runCycle(service)
+                call.resolve(JSObject().put("clients", clients).put("degradedReason", JSONObject.NULL))
+            } catch (e: Exception) {
+                Log.w(TAG, "getClients failed: ${exactError(e)}")
+                call.resolve(
+                    JSObject().put("clients", JSArray())
+                        .put("degradedReason", "probe_failed: " + exactError(e))
+                )
+            }
+        }
+    }
+
+    @PluginMethod
+    fun probeNow(call: PluginCall) {
+        CoroutineScope(Dispatchers.IO).launch {
+            val started = System.currentTimeMillis()
+            val (outcome, service) = awaitService()
+            if (service == null) {
+                call.resolve(
+                    JSObject().put("clients", JSArray())
+                        .put("probedAt", iso(started))
+                        .put("durationMs", System.currentTimeMillis() - started)
+                        .put("method", "none")
+                        .put("degradedReason", outcome ?: JSONObject.NULL)
+                )
+                return@launch
+            }
+            try {
+                val clients = runCycle(service)
+                val duration = System.currentTimeMillis() - started
+                val out = JSObject()
+                    .put("clients", clients)
+                    .put("probedAt", iso(started))
+                    .put("durationMs", duration)
+                    .put("method", "shizuku-service-snapshot+arp")
+                    .put("degradedReason", JSONObject.NULL)
+                notifyListeners(
+                    "probeCompleted",
+                    JSObject().put("clients", clients).put("probedAt", iso(started)).put("durationMs", duration)
+                )
+                call.resolve(out)
+            } catch (e: Exception) {
+                Log.w(TAG, "probeNow failed: ${exactError(e)}")
+                call.resolve(
+                    JSObject().put("clients", JSArray())
+                        .put("probedAt", iso(started))
+                        .put("durationMs", System.currentTimeMillis() - started)
+                        .put("method", "none")
+                        .put("degradedReason", "probe_failed: " + exactError(e))
+                )
+            }
+        }
+    }
+
+    private fun blockUnblock(call: PluginCall, add: Boolean) {
+        val macRaw = call.getString("mac")?.trim()
+        if (macRaw.isNullOrEmpty() || !MAC_REGEX.matches(macRaw)) {
+            call.resolve(
+                JSObject().put("ok", false).put("appliedVia", JSONObject.NULL)
+                    .put("reason", "invalid_argument")
+                    .put("error", "mac must be an explicit colon-form MAC argument, no default exists")
+                    .put("mac", macRaw ?: JSONObject.NULL)
+            )
+            return
+        }
+        val mac = macRaw.lowercase()
+        CoroutineScope(Dispatchers.IO).launch {
+            val (outcome, service) = awaitService()
+            if (service == null) {
+                val reason = when (outcome) {
+                    "shizuku_not_running" -> "shizuku_not_running"
+                    "permission_requested" -> "permission_required"
+                    else -> "service_unavailable"
+                }
+                call.resolve(
+                    JSObject().put("ok", false).put("appliedVia", JSONObject.NULL)
+                        .put("reason", reason).put("mac", mac)
+                        .put("error", outcome ?: JSONObject.NULL)
+                )
+                return@launch
+            }
+            try {
+                val parsed = JSONObject(if (add) service.blockMac(mac) else service.unblockMac(mac))
+                val svcResult = parsed.optString("result", "")
+                val appliedRaw = parsed.opt("applied")
+                val appliedBool = when (appliedRaw) {
+                    is Boolean -> appliedRaw
+                    is String -> appliedRaw.equals("true", ignoreCase = true)
+                    else -> false
+                }
+                val setSource = parsed.optString("setSource", "")
+                val appliedVia = when {
+                    svcResult == "already_blocked" -> "already_blocked"
+                    svcResult == "not_blocked" -> "not_blocked"
+                    setSource.contains("IWifiManager") -> "binder_shell"
+                    setSource.contains("WifiManager") -> "wifi_manager"
+                    else -> null
+                }
+                val ok = svcResult == "ok" && appliedBool || svcResult == "already_blocked" || svcResult == "not_blocked"
+                if (ok) {
+                    if (add) synchronized(cycleLock) { blockedMacs.add(mac) } else synchronized(cycleLock) { blockedMacs.remove(mac) }
+                }
+                val out = JSObject()
+                    .put("ok", ok)
+                    .put("appliedVia", appliedVia ?: JSONObject.NULL)
+                    .put("mac", mac)
+                    .put("blockedCount", parsed.opt("blockedCount") ?: JSONObject.NULL)
+                    .put("packageArg", parsed.optString("packageArg", "").ifEmpty { null } ?: JSONObject.NULL)
+                    .put("appliedRaw", appliedRaw ?: JSONObject.NULL)
+                when {
+                    ok && svcResult == "ok" -> out.put("reason", JSONObject.NULL)
+                    ok -> out.put("reason", svcResult)
+                    svcResult == "invalid_argument" -> out.put("reason", "invalid_argument").put("error", parsed.optString("error", ""))
+                    else -> {
+                        out.put("reason", parsed.optString("error", svcResult).ifEmpty { svcResult })
+                        val errs = JSArray()
+                        val errText = parsed.optString("error", "")
+                        if (errText.isNotEmpty()) errs.put(errText)
+                        out.put("errors", errs)
+                    }
+                }
+                call.resolve(out)
+            } catch (e: Exception) {
+                Log.w(TAG, "block/unblock service call failed: ${exactError(e)}")
+                call.resolve(
+                    JSObject().put("ok", false).put("appliedVia", JSONObject.NULL)
+                        .put("reason", exactError(e)).put("mac", mac)
+                )
+            }
+        }
+    }
+
+    @PluginMethod
+    fun blockClient(call: PluginCall) = blockUnblock(call, true)
+
+    @PluginMethod
+    fun unblockClient(call: PluginCall) = blockUnblock(call, false)
+
+    @PluginMethod
+    fun setWatchEnabled(call: PluginCall) {
+        val enabled = call.getBoolean("enabled")
+        if (enabled == null) {
+            call.resolve(
+                JSObject().put("enabled", false).put("result", "invalid_argument")
+                    .put("error", "enabled must be an explicit boolean argument")
+            )
+            return
+        }
+        CoroutineScope(Dispatchers.IO).launch {
+            val (outcome, service) = awaitService()
+            if (service == null) {
+                call.resolve(
+                    JSObject().put("enabled", false).put("callbackLive", false)
+                        .put("result", outcome ?: "refused").put("degradedReason", outcome ?: JSONObject.NULL)
+                )
+                return@launch
+            }
+            try {
+                if (enabled) {
+                    val parsed = JSONObject(service.startWatch())
+                    val result = parsed.optString("result", "")
+                    val live = parsed.optBoolean("callbackLive", false)
+                    val out = JSObject().put("enabled", live).put("callbackLive", live).put("result", result)
+                    val cap = parsed.opt("capability")
+                    if (cap is JSONObject) {
+                        val capJs = JSObject()
+                        for (k in cap.keys()) capJs.put(k, cap.get(k))
+                        out.put("capability", capJs)
+                    }
+                    if (result == "refused") out.put("error", parsed.optString("error", ""))
+                    call.resolve(out)
+                } else {
+                    val parsed = JSONObject(service.stopWatch())
+                    call.resolve(
+                        JSObject().put("enabled", false).put("callbackLive", false)
+                            .put("result", parsed.optString("result", "stopped"))
+                    )
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "setWatchEnabled failed: ${exactError(e)}")
+                call.resolve(
+                    JSObject().put("enabled", false).put("callbackLive", false)
+                        .put("result", "refused").put("error", exactError(e))
+                )
+            }
+        }
+    }
+
+    @PluginMethod
+    fun getPermissionStatus(call: PluginCall) {
+        val running = shizukuRunningSafe()
+        val granted = running && runCatching {
+            Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED
+        }.getOrDefault(false)
+        call.resolve(JSObject().put("shizukuRunning", running).put("granted", granted))
+    }
+}

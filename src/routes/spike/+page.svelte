@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
 	import { Spike } from '#lib/spike.js';
+	import { Phm } from '#lib/phm.js';
 	import type { PluginListenerHandle } from '@capacitor/core';
 
 	// Throwaway spike harness (S2-S6). Plain HTML only; no Material components (S7 not run).
@@ -24,6 +25,8 @@
 
 	let listenerHandle: PluginListenerHandle | undefined;
 	let tetheringListenerHandle: PluginListenerHandle | undefined;
+	let phmJoinedHandle: PluginListenerHandle | undefined;
+	let phmLeftHandle: PluginListenerHandle | undefined;
 
 	onMount(() => {
 		Spike.addListener('softApCallbackEvent', (event) => {
@@ -50,9 +53,35 @@
 				});
 			});
 
+		Phm.addListener('clientJoined', (event) => {
+			show('event clientJoined', event);
+		})
+			.then((handle) => {
+				phmJoinedHandle = handle;
+			})
+			.catch((e: unknown) => {
+				show('addListener clientJoined failed', {
+					error: e instanceof Error ? e.message : String(e)
+				});
+			});
+
+		Phm.addListener('clientLeft', (event) => {
+			show('event clientLeft', event);
+		})
+			.then((handle) => {
+				phmLeftHandle = handle;
+			})
+			.catch((e: unknown) => {
+				show('addListener clientLeft failed', {
+					error: e instanceof Error ? e.message : String(e)
+				});
+			});
+
 		return () => {
 			listenerHandle?.remove();
 			tetheringListenerHandle?.remove();
+			phmJoinedHandle?.remove();
+			phmLeftHandle?.remove();
 		};
 	});
 </script>
@@ -132,6 +161,15 @@
 <p>
 	<button onclick={() => run('trialWatchStart', () => Spike.trialWatchStart())}>S6 start watch</button>
 	<button onclick={() => run('trialWatchStop', () => Spike.trialWatchStop())}>S6 stop watch</button>
+</p>
+
+<h2>PHM product plugin</h2>
+<p>
+	<button onclick={() => run('Phm.getCapabilities', () => Phm.getCapabilities())}>
+		PHM capabilities
+	</button>
+	<button onclick={() => run('Phm.getClients', () => Phm.getClients())}>PHM clients</button>
+	<button onclick={() => run('Phm.probeNow', () => Phm.probeNow())}>PHM probe</button>
 </p>
 
 <pre>{output}</pre>
