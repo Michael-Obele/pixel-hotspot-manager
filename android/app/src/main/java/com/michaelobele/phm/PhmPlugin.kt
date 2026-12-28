@@ -201,17 +201,25 @@ class PhmPlugin : Plugin() {
     private var journalLoaded = false
     private var journalNextSeq = 1L
     private val journalEntries = mutableListOf<JSONObject>()
+    private var lastJournalLoadError: String? = null
+
+    // Entries appended while no load has ever succeeded. They carry no seq yet:
+    // seqs are assigned only after a successful load, merged ahead of newer
+    // appends, so a failed load can never overwrite the unreadable real file.
+    private val pendingJournalEntries = mutableListOf<JSONObject>()
 
     private fun journalFile() = java.io.File(context.filesDir, "phm-journal.json")
 
-    private fun loadJournalLocked() {
-        if (journalLoaded) return
+    /** Returns true when loaded (or already loaded). Failure stays retryable. */
+    private fun loadJournalLocked(): Boolean {
+        if (journalLoaded) return true
         val f = journalFile()
         try {
             if (!f.exists()) {
                 // Explicitly absent file = empty journal: a successful load.
                 journalLoaded = true
-                return
+                lastJournalLoadError = null
+                return true
             }
             val root = JSONObject(f.readText())
             val loaded = mutableListOf<JSONObject>()
@@ -231,16 +239,22 @@ class PhmPlugin : Plugin() {
             // reissue a seq at or below a TS-advanced cursor.
             journalNextSeq = maxOf(root.optLong("nextSeq", 1L), maxSeq + 1)
             journalLoaded = true
+            lastJournalLoadError = null
+            return true
         } catch (e: java.io.FileNotFoundException) {
             journalEntries.clear()
             journalNextSeq = 1L
             journalLoaded = true
+            lastJournalLoadError = null
+            return true
         } catch (e: Exception) {
             // Corrupt/failed load: keep loaded=false so a later retry can
-            // succeed instead of poisoning the process with an empty journal.
+            // succeed. Pending entries are untouched (separate list).
             journalEntries.clear()
             journalNextSeq = 1L
+            lastJournalLoadError = exactError(e)
             Log.w(TAG, "journal load failed (will retry next append): ${exactError(e)}")
+            return false
         }
     }
 
@@ -258,13 +272,31 @@ class PhmPlugin : Plugin() {
         }
     }
 
+    /** Assign seqs to pending entries (oldest first) and fold them into the journal. */
+    private fun mergePendingLocked() {
+        if (pendingJournalEntries.isEmpty()) return
+        for (pending in pendingJournalEntries) {
+            pending.put("seq", journalNextSeq++)
+            journalEntries.add(pending)
+        }
+        pendingJournalEntries.clear()
+        while (journalEntries.size > 500) journalEntries.removeAt(0)
+    }
+
     /** Append one presence transition. Never throws past the cycle. */
     private fun appendJournal(fp: String, kind: String, atMs: Long) {
         try {
             synchronized(journalLock) {
-                loadJournalLocked()
-                val entry = JSONObject().put("seq", journalNextSeq++).put("fp", fp)
-                    .put("kind", kind).put("at", atMs)
+                val entry = JSONObject().put("fp", fp).put("kind", kind).put("at", atMs)
+                if (!loadJournalLocked()) {
+                    // No successful load yet: defer persist entirely. The entry
+                    // waits pending (no seq consumed) until a load succeeds.
+                    pendingJournalEntries.add(entry)
+                    Log.w(TAG, "journal append deferred (load pending): $fp $kind")
+                    return
+                }
+                mergePendingLocked()
+                entry.put("seq", journalNextSeq++)
                 journalEntries.add(entry)
                 while (journalEntries.size > 500) journalEntries.removeAt(0)
                 persistJournalLocked()
@@ -278,11 +310,24 @@ class PhmPlugin : Plugin() {
     fun drainJournal(call: PluginCall) {
         val since = call.getInt("since")?.toLong() ?: 0L
         try {
-            val out = JSObject()
-            val arr = JSArray()
-            var cursor = since
             synchronized(journalLock) {
-                loadJournalLocked()
+                if (!loadJournalLocked()) {
+                    call.resolve(
+                        JSObject().put("entries", JSArray()).put("cursor", since)
+                            .put("degradedReason", "service_unavailable")
+                            .put("error", lastJournalLoadError ?: "journal load failed")
+                    )
+                    return
+                }
+                mergePendingLocked()
+                try {
+                    persistJournalLocked()
+                } catch (e: Exception) {
+                    Log.w(TAG, "journal persist after merge failed: ${exactError(e)}")
+                }
+                val out = JSObject()
+                val arr = JSArray()
+                var cursor = since
                 for (entry in journalEntries) {
                     val seq = entry.optLong("seq", 0L)
                     if (seq > since) {
@@ -290,10 +335,10 @@ class PhmPlugin : Plugin() {
                         if (seq > cursor) cursor = seq
                     }
                 }
+                out.put("entries", arr).put("cursor", cursor)
+                    .put("degradedReason", JSONObject.NULL)
+                call.resolve(out)
             }
-            out.put("entries", arr).put("cursor", cursor)
-                .put("degradedReason", JSONObject.NULL)
-            call.resolve(out)
         } catch (e: Exception) {
             Log.w(TAG, "drainJournal failed: ${exactError(e)}")
             call.resolve(
