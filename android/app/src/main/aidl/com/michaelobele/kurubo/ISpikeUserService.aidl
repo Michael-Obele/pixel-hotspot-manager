@@ -15,4 +15,10 @@ interface ISpikeUserService {
     String wifiMethodList() = 3;
 
     String forceDisconnectTrial(String mac) = 4;
+
+    String softApConfigSummary() = 5;
+
+    String blockMac(String mac) = 6;
+
+    String unblockMac(String mac) = 7;
 }

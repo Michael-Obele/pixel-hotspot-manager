@@ -54,9 +54,23 @@ export interface ShizukuMethodInfo {
 	signature: string;
 }
 
+export interface SoftApConfigField {
+	name: string;
+	value: string;
+}
+
 export interface ShizukuServiceResult {
 	result: string;
 	output?: string;
+	configSource?: string;
+	configClass?: string;
+	fields?: SoftApConfigField[];
+	applied?: boolean | string;
+	appliedRaw?: boolean;
+	blockedCount?: number;
+	blockedGetter?: string;
+	blockedSetter?: string;
+	setSource?: string;
 	events?: string[];
 	methods?: ShizukuMethodInfo[];
 	count?: number;
@@ -208,6 +222,9 @@ export interface SpikePlugin {
 	trialShizukuSoftAp(): Promise<ShizukuServiceResult>;
 	trialShizukuMethodList(): Promise<ShizukuServiceResult>;
 	trialShizukuDisconnect(options: { mac: string }): Promise<ShizukuServiceResult>;
+	trialShizukuSoftApConfig(): Promise<ShizukuServiceResult>;
+	trialShizukuBlockMac(options: { mac: string }): Promise<ShizukuServiceResult>;
+	trialShizukuUnblockMac(options: { mac: string }): Promise<ShizukuServiceResult>;
 	trialDisconnectList(): Promise<DisconnectListResult>;
 	trialDisconnect(options: { mac: string }): Promise<DisconnectResult>;
 	trialWatchStart(): Promise<WatchResult>;

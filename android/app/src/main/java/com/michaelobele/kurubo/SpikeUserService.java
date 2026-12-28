@@ -492,6 +492,426 @@ public class SpikeUserService extends ISpikeUserService.Stub {
         return null;
     }
 
+    // ---- SoftApConfiguration blocked-list trials (all reflective; the public
+    // stub exposes no get/setSoftApConfiguration and no blocked-list surface) ----
+
+    private static class SoftApConfigRead {
+        Object config;
+        String source;
+        String error;
+    }
+
+    private static class SoftApConfigWrite {
+        Object rawReturn;
+        String source;
+        String error;
+    }
+
+    private static List<Method> allMethodsDedup(Class<?> cls) {
+        return dedupMethods(cls.getMethods(), cls.getDeclaredMethods());
+    }
+
+    private Object wifiManagerInstance() {
+        if (context == null) return null;
+        try {
+            return context.getSystemService(Context.WIFI_SERVICE);
+        } catch (Exception e) {
+            Log.w(TAG, "WifiManager unavailable: " + exactError(e));
+            return null;
+        }
+    }
+
+    private SoftApConfigRead getLiveSoftApConfig() {
+        SoftApConfigRead read = new SoftApConfigRead();
+        List<String> errors = new ArrayList<>();
+        Object wm = wifiManagerInstance();
+        if (wm != null) {
+            for (Method m : allMethodsDedup(wm.getClass())) {
+                if (!m.getName().equals("getSoftApConfiguration") || m.getParameterCount() != 0) continue;
+                try {
+                    m.setAccessible(true);
+                    Object config = m.invoke(wm);
+                    if (config != null) {
+                        read.config = config;
+                        read.source = "WifiManager.getSoftApConfiguration";
+                        return read;
+                    }
+                    errors.add("WifiManager.getSoftApConfiguration returned null");
+                } catch (Exception e) {
+                    errors.add("WifiManager.getSoftApConfiguration: " + exactError(e));
+                }
+            }
+        }
+        try {
+            Object binder = wifiManagerBinder();
+            Class<?> iface = resolveIWifiManagerInterface();
+            for (Method m : allMethodsDedup(iface)) {
+                if (!m.getName().equals("getSoftApConfiguration") || m.getParameterCount() != 0) continue;
+                try {
+                    m.setAccessible(true);
+                    Object config = m.invoke(binder);
+                    if (config != null) {
+                        read.config = config;
+                        read.source = "IWifiManager.getSoftApConfiguration";
+                        return read;
+                    }
+                    errors.add("IWifiManager.getSoftApConfiguration returned null");
+                } catch (Exception e) {
+                    errors.add("IWifiManager.getSoftApConfiguration: " + exactError(e));
+                }
+            }
+            if (errors.isEmpty()) errors.add("no no-arg getSoftApConfiguration method on WifiManager or IWifiManager");
+        } catch (Exception e) {
+            errors.add("IWifiManager resolution: " + exactError(e));
+        }
+        read.error = String.join(" | ", errors);
+        return read;
+    }
+
+    private SoftApConfigWrite setLiveSoftApConfig(Object config) {
+        SoftApConfigWrite write = new SoftApConfigWrite();
+        List<String> errors = new ArrayList<>();
+        String pkg = context == null ? getContextPackageName() : context.getPackageName();
+        Object wm = wifiManagerInstance();
+        if (wm != null) {
+            for (Method m : allMethodsDedup(wm.getClass())) {
+                if (!m.getName().equals("setSoftApConfiguration") || m.getParameterCount() == 0
+                        || m.getParameterCount() > 2) continue;
+                Object[] args = buildSetConfigArgs(m, config, pkg);
+                if (args == null) {
+                    errors.add("WifiManager.setSoftApConfiguration unsupported signature: " + signatureOf(m));
+                    continue;
+                }
+                try {
+                    m.setAccessible(true);
+                    write.rawReturn = m.invoke(wm, args);
+                    write.source = "WifiManager.setSoftApConfiguration";
+                    return write;
+                } catch (Exception e) {
+                    errors.add("WifiManager.setSoftApConfiguration: " + exactError(e));
+                }
+            }
+        }
+        try {
+            Object binder = wifiManagerBinder();
+            Class<?> iface = resolveIWifiManagerInterface();
+            for (Method m : allMethodsDedup(iface)) {
+                if (!m.getName().equals("setSoftApConfiguration") || m.getParameterCount() == 0
+                        || m.getParameterCount() > 2) continue;
+                Object[] args = buildSetConfigArgs(m, config, pkg);
+                if (args == null) {
+                    errors.add("IWifiManager.setSoftApConfiguration unsupported signature: " + signatureOf(m));
+                    continue;
+                }
+                try {
+                    m.setAccessible(true);
+                    write.rawReturn = m.invoke(binder, args);
+                    write.source = "IWifiManager.setSoftApConfiguration";
+                    return write;
+                } catch (Exception e) {
+                    errors.add("IWifiManager.setSoftApConfiguration: " + exactError(e));
+                }
+            }
+            if (errors.isEmpty()) errors.add("no setSoftApConfiguration method on WifiManager or IWifiManager");
+        } catch (Exception e) {
+            errors.add("IWifiManager resolution: " + exactError(e));
+        }
+        write.error = String.join(" | ", errors);
+        return write;
+    }
+
+    private static String getContextPackageName() {
+        return "com.michaelobele.kurubo";
+    }
+
+    private static Object[] buildSetConfigArgs(Method m, Object config, String pkg) {
+        Class<?>[] pts = m.getParameterTypes();
+        Object[] args = new Object[pts.length];
+        boolean sawConfig = false;
+        for (int i = 0; i < pts.length; i++) {
+            if (pts[i] == config.getClass()) {
+                args[i] = config;
+                sawConfig = true;
+            } else if (pts[i] == String.class) {
+                args[i] = pkg;
+            } else {
+                return null;
+            }
+        }
+        return sawConfig ? args : null;
+    }
+
+    private static String stringifyConfigValue(Object value) {
+        if (value == null) return "null";
+        if (value instanceof List) {
+            StringBuilder sb = new StringBuilder("[");
+            List<?> list = (List<?>) value;
+            for (int i = 0; i < list.size(); i++) {
+                if (i > 0) sb.append(", ");
+                Object item = list.get(i);
+                sb.append(item == null ? "null" : item.toString());
+            }
+            return sb.append(']').toString();
+        }
+        if (value.getClass().getName().equals("android.util.SparseIntArray")) {
+            try {
+                Method sizeM = value.getClass().getMethod("size");
+                Method keyAtM = value.getClass().getMethod("keyAt", int.class);
+                Method valueAtM = value.getClass().getMethod("valueAt", int.class);
+                int size = (Integer) sizeM.invoke(value);
+                StringBuilder sb = new StringBuilder("{");
+                for (int i = 0; i < size; i++) {
+                    if (i > 0) sb.append(", ");
+                    sb.append(keyAtM.invoke(value, i)).append('=').append(valueAtM.invoke(value, i));
+                }
+                return sb.append('}').toString();
+            } catch (Exception e) {
+                return value.toString();
+            }
+        }
+        if (value.getClass().isArray()) {
+            if (value instanceof Object[]) return java.util.Arrays.toString((Object[]) value);
+            if (value instanceof int[]) return java.util.Arrays.toString((int[]) value);
+            if (value instanceof long[]) return java.util.Arrays.toString((long[]) value);
+            if (value instanceof boolean[]) return java.util.Arrays.toString((boolean[]) value);
+            return value.toString();
+        }
+        return value.toString();
+    }
+
+    private static boolean isRedactedGetter(String methodName) {
+        String n = methodName.toLowerCase(Locale.ROOT);
+        return n.contains("passphrase") || n.contains("password") || n.contains("key");
+    }
+
+    @Override
+    public String softApConfigSummary() {
+        SoftApConfigRead read = getLiveSoftApConfig();
+        if (read.config == null) {
+            JSONObject out = baseResult("refused");
+            try {
+                out.put("error", read.error == null ? "getSoftApConfiguration returned no config" : read.error);
+                out.put("fields", new JSONArray());
+            } catch (JSONException ignored) {
+            }
+            Log.w(TAG, "softApConfigSummary refused: " + read.error);
+            return out.toString();
+        }
+        JSONException jsonGuard = null;
+        JSONArray fields = new JSONArray();
+        for (Method m : allMethodsDedup(read.config.getClass())) {
+            if (m.getParameterCount() != 0 || java.lang.reflect.Modifier.isStatic(m.getModifiers())) continue;
+            String name = m.getName();
+            if (!(name.startsWith("get") || name.startsWith("is") || name.startsWith("has"))) continue;
+            JSONObject field = new JSONObject();
+            try {
+                field.put("name", name);
+                if (isRedactedGetter(name)) {
+                    // Never invoked: the value is not read at all.
+                    field.put("value", "[redacted]");
+                } else {
+                    try {
+                        m.setAccessible(true);
+                        field.put("value", stringifyConfigValue(m.invoke(read.config)));
+                    } catch (Exception e) {
+                        field.put("value", "error: " + exactError(e));
+                    }
+                }
+                fields.put(field);
+            } catch (JSONException e) {
+                jsonGuard = e;
+            }
+        }
+        JSONObject out = baseResult("ok");
+        try {
+            out.put("configSource", read.source);
+            out.put("configClass", read.config.getClass().getName());
+            out.put("fields", fields);
+            if (jsonGuard != null) out.put("warning", exactError(jsonGuard));
+        } catch (JSONException ignored) {
+        }
+        Log.i(TAG, "softApConfigSummary ok via " + read.source + ": " + fields.length() + " fields (secrets redacted, not invoked)");
+        return out.toString();
+    }
+
+    private static class BlockedListRead {
+        List<Object> macs;
+        String getterName;
+        String error;
+    }
+
+    private static BlockedListRead readBlockedList(Object config) {
+        BlockedListRead read = new BlockedListRead();
+        List<String> errors = new ArrayList<>();
+        for (Method m : allMethodsDedup(config.getClass())) {
+            if (m.getParameterCount() != 0) continue;
+            String n = m.getName().toLowerCase(Locale.ROOT);
+            if (!n.contains("block")) continue;
+            try {
+                m.setAccessible(true);
+                Object value = m.invoke(config);
+                if (value instanceof List) {
+                    read.macs = new ArrayList<>((List<?>) value);
+                    read.getterName = m.getName();
+                    return read;
+                }
+                errors.add(m.getName() + " returned non-List: " + (value == null ? "null" : value.getClass().getName()));
+            } catch (Exception e) {
+                errors.add(m.getName() + ": " + exactError(e));
+            }
+        }
+        read.error = errors.isEmpty()
+                ? "no blocked-list getter found on " + config.getClass().getName()
+                : String.join(" | ", errors);
+        return read;
+    }
+
+    private String changeBlocked(String mac, boolean add) {
+        if (mac == null || !mac.trim().matches("^([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}$")) {
+            JSONObject out = baseResult("invalid_argument");
+            try {
+                out.put("mac", mac == null ? "" : mac);
+                out.put("error", "mac must be a colon-form MAC address argument, no default exists");
+                out.put("applied", false);
+            } catch (JSONException ignored) {
+            }
+            return out.toString();
+        }
+        String macNorm = mac.trim().toLowerCase(Locale.ROOT);
+        SoftApConfigRead read = getLiveSoftApConfig();
+        if (read.config == null) {
+            JSONObject out = baseResult("refused");
+            try {
+                out.put("mac", macNorm);
+                out.put("applied", false);
+                out.put("error", read.error == null ? "getSoftApConfiguration returned no config" : read.error);
+            } catch (JSONException ignored) {
+            }
+            Log.w(TAG, (add ? "blockMac" : "unblockMac") + " refused at read: " + read.error);
+            return out.toString();
+        }
+        BlockedListRead blocked = readBlockedList(read.config);
+        if (blocked.macs == null) {
+            JSONObject out = baseResult("refused");
+            try {
+                out.put("mac", macNorm);
+                out.put("applied", false);
+                out.put("configSource", read.source);
+                out.put("error", "blocked list unreadable: " + blocked.error);
+            } catch (JSONException ignored) {
+            }
+            Log.w(TAG, (add ? "blockMac" : "unblockMac") + " refused at blocked-list read: " + blocked.error);
+            return out.toString();
+        }
+        List<Object> newList = new ArrayList<>(blocked.macs);
+        boolean present = false;
+        for (Object existing : newList) {
+            if (existing != null && existing.toString().equalsIgnoreCase(macNorm)) {
+                present = true;
+                break;
+            }
+        }
+        if (add && present) {
+            JSONObject out = baseResult("already_blocked");
+            try {
+                out.put("mac", macNorm);
+                out.put("applied", false);
+                out.put("blockedCount", newList.size());
+                out.put("configSource", read.source);
+                out.put("blockedGetter", blocked.getterName);
+            } catch (JSONException ignored) {
+            }
+            return out.toString();
+        }
+        if (!add && !present) {
+            JSONObject out = baseResult("not_blocked");
+            try {
+                out.put("mac", macNorm);
+                out.put("applied", false);
+                out.put("blockedCount", newList.size());
+                out.put("configSource", read.source);
+                out.put("blockedGetter", blocked.getterName);
+            } catch (JSONException ignored) {
+            }
+            return out.toString();
+        }
+        try {
+            if (add) {
+                newList.add(buildMacAddress(macNorm));
+            } else {
+                List<Object> filtered = new ArrayList<>();
+                for (Object existing : newList) {
+                    if (existing == null || !existing.toString().equalsIgnoreCase(macNorm)) filtered.add(existing);
+                }
+                newList = filtered;
+            }
+            Class<?> builderClass = Class.forName(read.config.getClass().getName() + "$Builder");
+            Constructor<?> copyCtor = builderClass.getDeclaredConstructor(read.config.getClass());
+            copyCtor.setAccessible(true);
+            Object builder = copyCtor.newInstance(read.config);
+            Method setBlocked = null;
+            for (Method m : allMethodsDedup(builderClass)) {
+                if (m.getParameterCount() != 1) continue;
+                Class<?> pt = m.getParameterTypes()[0];
+                if (!java.util.List.class.isAssignableFrom(pt)) continue;
+                if (!m.getName().toLowerCase(Locale.ROOT).contains("block")) continue;
+                setBlocked = m;
+                break;
+            }
+            if (setBlocked == null) {
+                throw new IllegalStateException(
+                        "no blocked-list setter (List param, name contains block) on " + builderClass.getName());
+            }
+            setBlocked.setAccessible(true);
+            setBlocked.invoke(builder, newList);
+            Method buildMethod = builderClass.getMethod("build");
+            buildMethod.setAccessible(true);
+            Object newConfig = buildMethod.invoke(builder);
+            SoftApConfigWrite write = setLiveSoftApConfig(newConfig);
+            JSONObject out = new JSONObject();
+            if (write.error != null) {
+                out.put("result", "refused");
+                out.put("error", write.error);
+                out.put("applied", false);
+            } else {
+                out.put("result", "ok");
+                out.put("applied", write.rawReturn instanceof Boolean ? write.rawReturn : String.valueOf(write.rawReturn));
+                if (write.rawReturn instanceof Boolean) out.put("appliedRaw", write.rawReturn);
+                out.put("setSource", write.source);
+            }
+            out.put("mac", macNorm);
+            out.put("blockedCount", newList.size());
+            out.put("configSource", read.source);
+            out.put("blockedGetter", blocked.getterName);
+            out.put("blockedSetter", setBlocked.getName());
+            Log.i(TAG, (add ? "blockMac" : "unblockMac") + " " + macNorm + " -> " + out.optString("result")
+                    + " applied=" + out.opt("applied") + " count=" + newList.size()
+                    + " via " + write.source);
+            return out.toString();
+        } catch (Exception e) {
+            JSONObject out = baseResult("refused");
+            try {
+                out.put("mac", macNorm);
+                out.put("applied", false);
+                out.put("error", exactError(e));
+                out.put("configSource", read.source);
+            } catch (JSONException ignored) {
+            }
+            Log.w(TAG, (add ? "blockMac" : "unblockMac") + " refused: " + exactError(e));
+            return out.toString();
+        }
+    }
+
+    @Override
+    public String blockMac(String mac) {
+        return changeBlocked(mac, true);
+    }
+
+    @Override
+    public String unblockMac(String mac) {
+        return changeBlocked(mac, false);
+    }
+
     @Override
     public String forceDisconnectTrial(String mac) {
         // Guard order mirrors the plugin: flag first, side-effect free while disarmed.

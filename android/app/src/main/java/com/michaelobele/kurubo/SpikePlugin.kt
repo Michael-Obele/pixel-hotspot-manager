@@ -1262,6 +1262,23 @@ class SpikePlugin : Plugin() {
         callShizukuService(call) { it.forceDisconnectTrial(mac) }
     }
 
+    @PluginMethod
+    fun trialShizukuSoftApConfig(call: PluginCall) {
+        callShizukuService(call) { it.softApConfigSummary() }
+    }
+
+    @PluginMethod
+    fun trialShizukuBlockMac(call: PluginCall) {
+        val mac = call.getString("mac") ?: ""
+        callShizukuService(call) { it.blockMac(mac) }
+    }
+
+    @PluginMethod
+    fun trialShizukuUnblockMac(call: PluginCall) {
+        val mac = call.getString("mac") ?: ""
+        callShizukuService(call) { it.unblockMac(mac) }
+    }
+
     // ---- S5: disconnect reflection list + gated attempt ----
 
     private fun disconnectCandidates(): List<Method> {
