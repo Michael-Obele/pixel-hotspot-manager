@@ -33,6 +33,13 @@
 
 	const connectedFingerprints = $derived(new Set(currentClients.map((c) => c.fingerprint)));
 
+	function rowKeydown(event: KeyboardEvent, fingerprint: string): void {
+		if (event.key === 'Enter' || event.key === ' ') {
+			event.preventDefault();
+			void goto(`/device/${encodeURIComponent(fingerprint)}`);
+		}
+	}
+
 	function deviceFor(client: PhmClient): DeviceRecord | undefined {
 		return storeDevices.find((d) => d.fingerprint === client.fingerprint);
 	}
@@ -293,13 +300,15 @@
 			{:else}
 				<List>
 					{#each connected as client (client.fingerprint)}
-						<a class="row-link" href={`/device/${encodeURIComponent(client.fingerprint)}`}>
-							<ListItem
-								headline={headlineFor(client)}
-								supportingText={`${client.ip ?? 'no IP'} · ${deviceFor(client)?.vendor || vendorForMac(client.mac)} · seen ${relativeTime(client.lastSeenAt)}`}
-								leadingAvatar={initialsFor(headlineFor(client))}
-							/>
-						</a>
+						<ListItem
+							class="device-row"
+							tabindex={0}
+							onclick={() => goto(`/device/${encodeURIComponent(client.fingerprint)}`)}
+							onkeydown={(event) => rowKeydown(event, client.fingerprint)}
+							headline={headlineFor(client)}
+							supportingText={`${client.ip ?? 'no IP'} · ${deviceFor(client)?.vendor || vendorForMac(client.mac)} · seen ${relativeTime(client.lastSeenAt)}`}
+							leadingAvatar={initialsFor(headlineFor(client))}
+						/>
 					{/each}
 				</List>
 			{/if}
@@ -310,13 +319,15 @@
 				<h2>Recently seen</h2>
 				<List>
 					{#each recent as device (device.fingerprint)}
-						<a class="row-link" href={`/device/${encodeURIComponent(device.fingerprint)}`}>
-							<ListItem
-								headline={recentHeadline(device)}
-								supportingText={`${device.macs.at(-1) ?? device.fingerprint} · ${device.vendor || 'Unknown vendor'} · seen ${relativeTime(device.lastSeenAt)}`}
-								leadingAvatar={initialsFor(recentHeadline(device))}
-							/>
-						</a>
+						<ListItem
+							class="device-row"
+							tabindex={0}
+							onclick={() => goto(`/device/${encodeURIComponent(device.fingerprint)}`)}
+							onkeydown={(event) => rowKeydown(event, device.fingerprint)}
+							headline={recentHeadline(device)}
+							supportingText={`${device.macs.at(-1) ?? device.fingerprint} · ${device.vendor || 'Unknown vendor'} · seen ${relativeTime(device.lastSeenAt)}`}
+							leadingAvatar={initialsFor(recentHeadline(device))}
+						/>
 					{/each}
 				</List>
 			</section>
@@ -365,9 +376,7 @@
 	.degraded-title {
 		font-weight: 500;
 	}
-	.row-link {
-		display: block;
-		color: inherit;
-		text-decoration: none;
+	:global(.device-row) {
+		cursor: pointer;
 	}
 </style>
