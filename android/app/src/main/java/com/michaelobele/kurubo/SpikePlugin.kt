@@ -104,9 +104,12 @@ class SpikePlugin : Plugin() {
             call.resolve(JSObject().put("result", "refused").put("error", msg).put("methodTried", "none"))
             return
         }
+        var executor: ExecutorService? = null
         try {
             unregisterSoftApInternal("before_re_register")
-            val executor = Executors.newSingleThreadExecutor()
+            val newExecutor = Executors.newSingleThreadExecutor()
+            executor = newExecutor
+            val executorLocal = newExecutor
             val handler = object : InvocationHandler {
                 override fun invoke(proxy: Any, m: Method, args: Array<out Any?>?): Any? {
                     val detail = m.name + "(" +
@@ -141,13 +144,14 @@ class SpikePlugin : Plugin() {
             for ((i, pt) in method.parameterTypes.withIndex()) {
                 args[i] = when {
                     pt == iface || pt.isAssignableFrom(iface) -> proxy
-                    Executor::class.java.isAssignableFrom(pt) -> executor
+                    Executor::class.java.isAssignableFrom(pt) -> executorLocal
                     pt == Handler::class.java -> softApHandler
                     else -> { unsupported = pt.name; null }
                 }
             }
             if (unsupported != null) {
-                executor.shutdown()
+                executorLocal.shutdown()
+                executor = null
                 val msg = "unsupported parameter type $unsupported in ${signatureOf(method)}"
                 Log.w(TAG, "trialSoftApCallback refused: $msg")
                 call.resolve(JSObject().put("result", "refused").put("error", msg)
@@ -158,7 +162,7 @@ class SpikePlugin : Plugin() {
             method.invoke(wm, *args)
             softApCallbackProxy = proxy
             softApCallbackInterface = iface
-            softApExecutor = executor
+            softApExecutor = executorLocal
             softApHandler.removeCallbacks(softApAutoUnregister)
             softApHandler.postDelayed(softApAutoUnregister, 20_000L)
             Log.i(TAG, "trialSoftApCallback registered via ${signatureOf(method)}")
@@ -166,6 +170,12 @@ class SpikePlugin : Plugin() {
                 .put("methodTried", signatureOf(method)).put("interfaceClass", iface.name)
                 .put("detail", "Auto-unregisters after 20s or on trialSoftApUnregister; events go to logcat tag KuruboSpike and softApCallbackEvent listeners."))
         } catch (e: Exception) {
+            // Registration failed: shut down the executor created for this attempt
+            // unless it was stored as the live callback executor.
+            if (executor != null && softApExecutor !== executor) {
+                executor?.shutdown()
+                executor = null
+            }
             val msg = exactError(e)
             Log.w(TAG, "trialSoftApCallback refused: $msg via ${signatureOf(method)}")
             call.resolve(JSObject().put("result", "refused").put("error", msg)
@@ -261,9 +271,9 @@ class SpikePlugin : Plugin() {
 
     // ---- S4: /24 ping sweep ----
 
-    private data class OwnAddress(val ip: String, val source: String, val candidates: List<String>)
+    private data class OwnAddress(val ip: String?, val source: String, val candidates: List<String>)
 
-    private fun deriveOwnApAddress(): OwnAddress? {
+    private fun deriveOwnApAddress(): OwnAddress {
         val candidates = mutableListOf<String>()
         var best: Pair<String, Int>? = null
         var bestSource: String? = null
@@ -284,9 +294,11 @@ class SpikePlugin : Plugin() {
                     if (low.contains("wlan")) score += 20
                     if (caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true) score += 30
                     if (caps?.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) == true) score -= 100
-                    candidates.add("$ip on $iface (score=$score, source=linkProperties)")
-                    Log.i(TAG, "LinkProperties candidate: $ip on $iface score=$score")
-                    if (best == null || score > best!!.second) {
+                    val rejected = score <= 0
+                    candidates.add("$ip on $iface (score=$score, source=linkProperties" +
+                        if (rejected) ", rejected: score <= 0)" else ")")
+                    Log.i(TAG, "LinkProperties candidate: $ip on $iface score=$score rejected=$rejected")
+                    if (!rejected && (best == null || score > best!!.second)) {
                         best = ip to score; bestSource = "linkProperties:$iface"
                     }
                 }
@@ -305,15 +317,21 @@ class SpikePlugin : Plugin() {
                 gatewayField.isAccessible = true
                 val v = gatewayField.getInt(dhcp)
                 val ip = "${v and 0xff}.${(v shr 8) and 0xff}.${(v shr 16) and 0xff}.${(v shr 24) and 0xff}"
-                candidates.add("$ip (source=dhcpGateway)")
-                return OwnAddress(ip, "dhcpGateway", candidates)
+                if (ip.startsWith("0.")) {
+                    // 0.0.0.0 and any 0.x /24 are not a SoftAP address; fall through to subnet_unknown.
+                    candidates.add("$ip (source=dhcpGateway, rejected: 0.x gateway)")
+                    Log.w(TAG, "DHCP gateway candidate rejected: $ip")
+                } else {
+                    candidates.add("$ip (source=dhcpGateway)")
+                    return OwnAddress(ip, "dhcpGateway", candidates)
+                }
             }
             candidates.add("dhcp gateway not readable (no getDhcpInfo/gateway)")
         } catch (e: Exception) {
             candidates.add("dhcp gateway read failed: ${exactError(e)}")
             Log.w(TAG, "DHCP gateway derivation failed: ${exactError(e)}")
         }
-        return null
+        return OwnAddress(null, "subnet_unknown", candidates)
     }
 
     @PluginMethod
@@ -321,14 +339,16 @@ class SpikePlugin : Plugin() {
         CoroutineScope(Dispatchers.IO).launch {
             val started = System.currentTimeMillis()
             val own = deriveOwnApAddress()
-            if (own == null) {
+            val ownIp = own.ip
+            if (ownIp == null) {
                 Log.w(TAG, "trialSweep: subnet_unknown")
                 call.resolve(JSObject().put("result", "refused").put("error", "subnet_unknown: no SoftAP address from LinkProperties or DHCP gateway")
+                    .put("candidates", JSArray(own.candidates))
                     .put("responders", JSArray()))
                 return@launch
             }
-            val prefix = own.ip.substringBeforeLast(".")
-            val ownHost = own.ip.substringAfterLast(".").toIntOrNull()
+            val prefix = ownIp.substringBeforeLast(".")
+            val ownHost = ownIp.substringAfterLast(".").toIntOrNull()
             val jobs = (1..254).filter { it != ownHost }.map { host ->
                 async {
                     val ip = "$prefix.$host"
@@ -350,9 +370,9 @@ class SpikePlugin : Plugin() {
                     .put("mac", a?.mac ?: "unknown")
                     .put("interface", a?.iface ?: "unknown"))
             }
-            Log.i(TAG, "trialSweep: own=${own.ip} source=${own.source} responders=$responders in ${duration}ms")
+            Log.i(TAG, "trialSweep: own=$ownIp source=${own.source} responders=$responders in ${duration}ms")
             call.resolve(JSObject().put("result", "ok")
-                .put("ownApAddress", own.ip).put("subnet", "$prefix.0/24").put("source", own.source)
+                .put("ownApAddress", ownIp).put("subnet", "$prefix.0/24").put("source", own.source)
                 .put("candidates", JSArray(own.candidates))
                 .put("sweepDurationMs", duration)
                 .put("responders", arr))
@@ -407,10 +427,7 @@ class SpikePlugin : Plugin() {
                     param.getMethod("fromBytes", ByteArray::class.java).invoke(null, macBytes(mac))
                 }.getOrNull()
             }
-            param == java.lang.Integer.TYPE || param == Integer::class.java -> 0
-            param == java.lang.Boolean.TYPE || param == java.lang.Boolean::class.java -> false
-            param == java.lang.Long.TYPE || param == java.lang.Long::class.java -> 0L
-            else -> null // e.g. WifiClient objects: cannot be built from a MAC alone; skip.
+            else -> null // Only MAC-shaped params (String/MacAddress/byte[]) are buildable; all else skips.
         }
     }
 
@@ -421,7 +438,7 @@ class SpikePlugin : Plugin() {
             Log.i(TAG, "trialDisconnect blocked: debug_disabled (mac supplied: ${mac != null})")
             call.resolve(JSObject().put("result", "debug_disabled")
                 .put("detail", "DEBUG_TRIALS is false in this build; controller flips it for S5.")
-                .put("macProvided", mac != null))
+                .put("macProvided", !mac.isNullOrBlank()))
             return
         }
         if (mac.isNullOrBlank() || !MAC_REGEX.matches(mac)) {
@@ -436,22 +453,31 @@ class SpikePlugin : Plugin() {
         }
         val attempts = JSArray()
         var invokedMethod: String? = null
+        var lastInvokedMethod: String? = null
         for (m in disconnectCandidates()) {
-            if (m.parameterCount == 0 || m.parameterCount > 2) {
-                attempts.put(JSObject().put("method", signatureOf(m)).put("outcome", "skipped_no_mac_sized_signature"))
+            if (m.parameterCount == 0) {
+                attempts.put(JSObject().put("method", signatureOf(m)).put("outcome", "skipped_no_parameters"))
+                continue
+            }
+            // Only invoke when every parameter is MAC-shaped (String, MacAddress, byte[]).
+            val badParam = m.parameterTypes.firstOrNull { pt ->
+                pt != String::class.java && pt != ByteArray::class.java && pt.name != "android.net.MacAddress"
+            }
+            if (badParam != null) {
+                attempts.put(JSObject().put("method", signatureOf(m))
+                    .put("outcome", "skipped_non_mac_parameter:" + badParam.name))
                 continue
             }
             val args = arrayOfNulls<Any>(m.parameterCount)
-            var fits = true
-            var macUsed = false
+            var buildFailed: String? = null
             for ((i, pt) in m.parameterTypes.withIndex()) {
                 val built = buildMacArg(pt, mac)
-                if (built == null) { fits = false; break }
-                if (pt == String::class.java || pt.name == "android.net.MacAddress" || pt == ByteArray::class.java) macUsed = true
+                if (built == null) { buildFailed = pt.name; break }
                 args[i] = built
             }
-            if (!fits || !macUsed) {
-                attempts.put(JSObject().put("method", signatureOf(m)).put("outcome", "skipped_signature_does_not_fit_mac"))
+            if (buildFailed != null) {
+                attempts.put(JSObject().put("method", signatureOf(m))
+                    .put("outcome", "skipped_mac_arg_build_failed:" + buildFailed))
                 continue
             }
             try {
@@ -460,8 +486,12 @@ class SpikePlugin : Plugin() {
                 val outcome = "invoked_return=" + (r?.toString() ?: "void/null")
                 attempts.put(JSObject().put("method", signatureOf(m)).put("outcome", outcome))
                 Log.i(TAG, "trialDisconnect invoked ${signatureOf(m)} for $mac -> $outcome")
-                invokedMethod = signatureOf(m)
-                break
+                lastInvokedMethod = signatureOf(m)
+                if (r == true) {
+                    // Stop early only on a true result; false/void attempts keep going.
+                    invokedMethod = signatureOf(m)
+                    break
+                }
             } catch (e: Exception) {
                 val outcome = "refused: " + exactError(e)
                 attempts.put(JSObject().put("method", signatureOf(m)).put("outcome", outcome))
@@ -471,7 +501,7 @@ class SpikePlugin : Plugin() {
         call.resolve(JSObject()
             .put("result", if (invokedMethod != null) "invoked" else "refused")
             .put("mac", mac)
-            .put("methodTried", invokedMethod ?: "none_invoked")
+            .put("methodTried", invokedMethod ?: lastInvokedMethod ?: "none_invoked")
             .put("attempts", attempts))
     }
 

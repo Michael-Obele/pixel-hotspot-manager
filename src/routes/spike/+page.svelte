@@ -1,5 +1,7 @@
 <script lang="ts">
+	import { onMount } from 'svelte';
 	import { Spike } from '#lib/spike.js';
+	import type { PluginListenerHandle } from '@capacitor/core';
 
 	// Throwaway spike harness (S2-S6). Plain HTML only; no Material components (S7 not run).
 	let output = $state('');
@@ -18,12 +20,24 @@
 		}
 	}
 
-	Spike.addListener('softApCallbackEvent', (event) => {
-		show('event softApCallbackEvent', event);
-	}).catch((e: unknown) => {
-		show('addListener softApCallbackEvent failed', {
-			error: e instanceof Error ? e.message : String(e)
-		});
+	let listenerHandle: PluginListenerHandle | undefined;
+
+	onMount(() => {
+		Spike.addListener('softApCallbackEvent', (event) => {
+			show('event softApCallbackEvent', event);
+		})
+			.then((handle) => {
+				listenerHandle = handle;
+			})
+			.catch((e: unknown) => {
+				show('addListener softApCallbackEvent failed', {
+					error: e instanceof Error ? e.message : String(e)
+				});
+			});
+
+		return () => {
+			listenerHandle?.remove();
+		};
 	});
 </script>
 
