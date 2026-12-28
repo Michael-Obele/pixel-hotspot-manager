@@ -1,6 +1,6 @@
 import { registerPlugin, type PluginListenerHandle } from '@capacitor/core';
 import * as v from 'valibot';
-import { getSettings, listDevices } from './stores.js';
+import { db, getSettings, listDevices, updateSettings, type SessionRecord } from './stores.js';
 
 /**
  * Product bridge (M2a). Discovery/block run in the Shizuku user service;
@@ -36,6 +36,7 @@ export interface PhmCapabilities {
 	subnet: string | null;
 	ownApAddress: string | null;
 	degradedReason: string | null;
+	error?: string;
 }
 
 export interface PhmHotspotState {
@@ -46,6 +47,7 @@ export interface PhmHotspotState {
 	frequencySource: FrequencySource;
 	clientCount: number;
 	degradedReason: string | null;
+	error?: string;
 }
 
 export interface PhmClient {
@@ -61,6 +63,7 @@ export interface PhmClient {
 export interface PhmClientsResult {
 	clients: PhmClient[];
 	degradedReason: string | null;
+	error?: string;
 }
 
 export interface PhmProbeResult {
@@ -69,6 +72,7 @@ export interface PhmProbeResult {
 	durationMs: number;
 	method: string;
 	degradedReason: string | null;
+	error?: string;
 }
 
 export interface PhmBlockResult {
@@ -95,6 +99,20 @@ export interface PhmWatchResult {
 	result?: string;
 	capability?: Record<string, unknown>;
 	degradedReason?: string | null;
+	error?: string;
+}
+
+export interface PhmJournalEntry {
+	seq: number;
+	fp: string;
+	kind: 'joined' | 'left' | string;
+	at: number;
+}
+
+export interface PhmJournalDrain {
+	entries: PhmJournalEntry[];
+	cursor: number;
+	degradedReason: string | null;
 	error?: string;
 }
 
@@ -128,6 +146,7 @@ export interface PhmPlugin {
 		knownCount: number;
 	}>;
 	openHotspotSettings(): Promise<{ ok: boolean; intent?: string; error?: string }>;
+	drainJournal(options: { since: number }): Promise<PhmJournalDrain>;
 	getPermissionStatus(): Promise<PhmPermissionStatus>;
 	addListener(
 		eventName: 'clientJoined' | 'clientLeft',
@@ -288,6 +307,59 @@ export async function syncWatchConfig(): Promise<void> {
 		});
 	} catch (e) {
 		console.warn('syncWatchConfig failed', e);
+	}
+}
+
+/**
+ * Reconciles the plugin presence journal into TS sessions/events.
+ * Idempotent against the foreground diff logic: a join is skipped when a
+ * session is already open for the fingerprint, a leave is skipped when no
+ * session is open. Timestamps come from the journal, not cycle time.
+ * Returns the number of entries applied. Never throws.
+ */
+export async function reconcileJournal(): Promise<number> {
+	try {
+		const settings = await getSettings();
+		const since = settings.journalCursor ?? 0;
+		const drained = await Phm.drainJournal({ since });
+		const entries = [...drained.entries].sort((a, b) => a.seq - b.seq);
+		let applied = 0;
+		for (const entry of entries) {
+			const atIso = new Date(entry.at).toISOString();
+			const sessions = (await db.sessions
+				.where('byFingerprint')
+				.equals(entry.fp)
+				.toArray()) as unknown as SessionRecord[];
+			const open = sessions.find((s) => s.leftAt === null);
+			if (entry.kind === 'joined') {
+				if (open) continue;
+				await db.sessions.add({ fingerprint: entry.fp, joinedAt: atIso, leftAt: null });
+				await db.events.add({
+					kind: 'joined',
+					fingerprint: entry.fp,
+					at: atIso,
+					detail: `joined ${entry.fp} (journal)`
+				});
+				applied++;
+			} else if (entry.kind === 'left') {
+				if (!open || open.id === undefined) continue;
+				await db.sessions.put({ ...open, leftAt: atIso });
+				await db.events.add({
+					kind: 'left',
+					fingerprint: entry.fp,
+					at: atIso,
+					detail: `left ${entry.fp} (journal)`
+				});
+				applied++;
+			}
+		}
+		if (drained.cursor !== since) {
+			await updateSettings({ journalCursor: drained.cursor });
+		}
+		return applied;
+	} catch (e) {
+		console.warn('reconcileJournal failed', e);
+		return 0;
 	}
 }
 

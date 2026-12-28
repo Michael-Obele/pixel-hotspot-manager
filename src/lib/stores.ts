@@ -49,6 +49,8 @@ export type SettingsRecord = {
 	themeMode: 'system' | 'light' | 'dark';
 	seedColor: string;
 	onboardingDone: boolean;
+	/** Last consumed plugin journal seq (M6 session sync cursor). */
+	journalCursor: number;
 };
 
 /** A client as handed over by the Phm bridge (extra fields tolerated). */
@@ -74,7 +76,8 @@ export const DEFAULT_SETTINGS: SettingsRecord = {
 	probeIntervalSeconds: 5,
 	themeMode: 'system',
 	seedColor: DEFAULT_SEED_COLOR,
-	onboardingDone: false
+	onboardingDone: false,
+	journalCursor: 0
 };
 
 export const db = createReactiveDB({

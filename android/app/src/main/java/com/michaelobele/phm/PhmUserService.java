@@ -171,6 +171,7 @@ public class PhmUserService extends IPhmUserService.Stub {
     private volatile List<String[]> latestClients = new ArrayList<>();
     private volatile JSONObject capabilityJson;
     private volatile String latestStateSummary;
+    private volatile int latestStateValue = -1;
     private volatile List<String> blockedConnecting = new ArrayList<>();
     // callbackLive means "a callback has actually been delivered", not merely
     // "registered": false until the first event arrives after (re)registration.
@@ -267,6 +268,9 @@ public class PhmUserService extends IPhmUserService.Stub {
             capabilityJson = capabilityToJson(args[0]);
         } else if (name.equals("onStateChanged")) {
             latestStateSummary = summary;
+            if (args != null && args.length > 0 && args[0] instanceof Number) {
+                latestStateValue = ((Number) args[0]).intValue();
+            }
         } else if (name.toLowerCase(Locale.ROOT).contains("block")) {
             List<String> blocked = new ArrayList<>();
             if (args != null) {
@@ -495,6 +499,7 @@ public class PhmUserService extends IPhmUserService.Stub {
             // start reports callbackLive=false until a fresh delivery arrives.
             capabilityJson = null;
             latestStateSummary = null;
+            latestStateValue = -1;
             watchError = null;
             firstCallbackDelivered = false;
             latestFrequencyMhz = -1;
@@ -531,6 +536,7 @@ public class PhmUserService extends IPhmUserService.Stub {
             if (latestStateSummary != null) {
                 JSONObject sc = new JSONObject();
                 sc.put("summary", latestStateSummary);
+                if (latestStateValue >= 0) sc.put("state", latestStateValue);
                 out.put("stateChanged", sc);
             } else {
                 out.put("stateChanged", JSONObject.NULL);

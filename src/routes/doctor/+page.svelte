@@ -13,6 +13,7 @@
 	let blockedCount = $state<string | number>(0);
 	let settings = $state<SettingsRecord | null>(null);
 	let clearOpen = $state(false);
+	let storeError = $state<string | null>(null);
 	let snackbarOpen = $state(false);
 	let snackbarMessage = $state('');
 
@@ -27,6 +28,7 @@
 	}
 
 	async function load(): Promise<void> {
+		try {
 		const [caps, state, clients] = await Promise.all([
 			PhmValidated.getCapabilities(),
 			PhmValidated.getHotspotState(),
@@ -40,6 +42,10 @@
 			blockedCount = blocked.degradedReason ? 'unknown' : blocked.macs.length;
 		} catch {
 			blockedCount = 'unknown';
+		}
+		storeError = null;
+		} catch (e) {
+			storeError = e instanceof Error ? e.message : String(e);
 		}
 	}
 
@@ -115,7 +121,11 @@
 
 	onMount(() => {
 		(async () => {
-			settings = await getSettings();
+			try {
+				settings = await getSettings();
+			} catch (e) {
+				storeError = e instanceof Error ? e.message : String(e);
+			}
 			await load();
 		})();
 	});
@@ -130,6 +140,15 @@
 		</IconButton>
 		<h1>Doctor</h1>
 	</header>
+
+	{#if storeError}
+		<Card>
+			<div class="card-body">
+				<p class="degraded-title">Local store unavailable</p>
+				<p>The device store could not be read ({storeError}). Clear history below may reset it.</p>
+			</div>
+		</Card>
+	{/if}
 
 	<section aria-label="Shizuku status">
 		<h2>Shizuku</h2>
@@ -276,6 +295,9 @@
 	}
 	.subtle {
 		color: var(--mtrl-sys-color-on-surface-variant);
+	}
+	.degraded-title {
+		font-weight: 500;
 	}
 	section {
 		display: flex;

@@ -35,6 +35,7 @@
 	let confirmOpen = $state(false);
 	let snackbarOpen = $state(false);
 	let snackbarMessage = $state('');
+	let sessionsError = $state<string | null>(null);
 
 	const deviceMacs = $derived(device?.macs ?? [fp]);
 	const isBlocked = $derived(
@@ -92,11 +93,16 @@
 	}
 
 	async function loadSessions(): Promise<void> {
-		const rows = (await db.sessions
-			.where('byFingerprint')
-			.equals(fp)
-			.toArray()) as unknown as SessionRecord[];
-		sessions = rows.sort((a, b) => b.joinedAt.localeCompare(a.joinedAt));
+		try {
+			const rows = (await db.sessions
+				.where('byFingerprint')
+				.equals(fp)
+				.toArray()) as unknown as SessionRecord[];
+			sessions = rows.sort((a, b) => b.joinedAt.localeCompare(a.joinedAt));
+			sessionsError = null;
+		} catch (e) {
+			sessionsError = e instanceof Error ? e.message : String(e);
+		}
 	}
 
 	async function refreshBlocked(): Promise<void> {
@@ -264,7 +270,9 @@
 
 		<section aria-label="Connection history">
 			<h2>Connection history</h2>
-			{#if sessions.length === 0}
+			{#if sessionsError}
+				<p class="subtle">Local store unavailable ({sessionsError}).</p>
+			{:else if sessions.length === 0}
 				<p class="subtle">No recorded sessions yet.</p>
 			{:else}
 				<List>

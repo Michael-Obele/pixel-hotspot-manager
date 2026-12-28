@@ -6,6 +6,7 @@
 	import {
 		Phm,
 		PhmValidated,
+		reconcileJournal,
 		syncWatchConfig,
 		type PhmCapabilities,
 		type PhmClient,
@@ -31,6 +32,7 @@
 	let settings = $state<SettingsRecord | null>(null);
 
 	const live = liveDevices();
+	const storeError = $derived(live.error ? (live.error instanceof Error ? live.error.message : String(live.error)) : null);
 	const storeDevices = $derived<DeviceRecord[]>((live.current ?? []) as unknown as DeviceRecord[]);
 
 	const connectedFingerprints = $derived(new Set(currentClients.map((c) => c.fingerprint)));
@@ -140,6 +142,7 @@
 			} else {
 				currentClients = [];
 			}
+			await reconcileJournal();
 		} catch (e) {
 			console.warn('refresh failed', e);
 			degradedReason = 'service_unavailable';
@@ -171,6 +174,7 @@
 			currentClients = [];
 		} finally {
 			refreshInFlight = false;
+			await reconcileJournal();
 		}
 	}
 
@@ -297,7 +301,14 @@
 		</div>
 	</Card>
 
-	{#if degradedMessage}
+	{#if storeError}
+		<Card>
+			<div class="card-body">
+				<p class="degraded-title">Local store unavailable</p>
+				<p>The device store could not be read ({storeError}). Doctor → Clear history may reset it.</p>
+			</div>
+		</Card>
+	{:else if degradedMessage}
 		<Card>
 			<div class="card-body">
 				<p class="degraded-title">Hotspot details unavailable</p>
@@ -398,5 +409,9 @@
 	}
 	:global(.device-row) {
 		cursor: pointer;
+	}
+	:global(.device-row:focus-visible) {
+		outline: 2px solid var(--mtrl-sys-color-primary);
+		outline-offset: 2px;
 	}
 </style>

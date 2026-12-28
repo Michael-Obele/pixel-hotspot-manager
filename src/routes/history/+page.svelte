@@ -136,4 +136,8 @@
 	:global(.history-row) {
 		cursor: pointer;
 	}
+	:global(.history-row:focus-visible) {
+		outline: 2px solid var(--mtrl-sys-color-primary);
+		outline-offset: 2px;
+	}
 </style>

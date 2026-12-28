@@ -174,8 +174,108 @@ class PhmPlugin : Plugin() {
 
     private fun degradedObject(outcome: String?): JSObject {
         val out = JSObject()
-        if (outcome != null) out.put("degradedReason", outcome)
+        putDegraded(out, outcome)
         return out
+    }
+
+    /**
+     * The one degraded-reason mapping: only documented tokens reach
+     * `degradedReason`; exact free-form text goes to a separate `error` field.
+     */
+    private fun degradedToken(outcome: String?): String? = when (outcome) {
+        null, "shizuku_not_running", "permission_required", "service_unavailable" -> outcome
+        else -> "service_unavailable"
+    }
+
+    private fun putDegraded(out: JSObject, outcome: String?) {
+        val token = degradedToken(outcome)
+        out.put("degradedReason", token ?: JSONObject.NULL)
+        if (token == "service_unavailable" && outcome != null && outcome != token) {
+            out.put("error", outcome)
+        }
+    }
+
+    // ---- presence journal (app-private file, capped 500, seq-cursor drained by TS) ----
+
+    private val journalLock = Object()
+    private var journalLoaded = false
+    private var journalNextSeq = 1L
+    private val journalEntries = mutableListOf<JSONObject>()
+
+    private fun journalFile() = java.io.File(context.filesDir, "phm-journal.json")
+
+    private fun loadJournalLocked() {
+        if (journalLoaded) return
+        journalLoaded = true
+        try {
+            val f = journalFile()
+            if (f.exists()) {
+                val root = JSONObject(f.readText())
+                journalNextSeq = root.optLong("nextSeq", 1L)
+                val arr = root.optJSONArray("entries")
+                if (arr != null) {
+                    for (i in 0 until arr.length()) {
+                        arr.optJSONObject(i)?.let { journalEntries.add(it) }
+                    }
+                }
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "journal load failed: ${exactError(e)}")
+        }
+    }
+
+    private fun persistJournalLocked() {
+        val root = JSONObject().put("nextSeq", journalNextSeq)
+            .put("entries", org.json.JSONArray(journalEntries))
+        val tmp = java.io.File(context.filesDir, "phm-journal.json.tmp")
+        tmp.writeText(root.toString())
+        tmp.renameTo(journalFile())
+    }
+
+    /** Append one presence transition. Never throws past the cycle. */
+    private fun appendJournal(fp: String, kind: String, atMs: Long) {
+        try {
+            synchronized(journalLock) {
+                loadJournalLocked()
+                val entry = JSONObject().put("seq", journalNextSeq++).put("fp", fp)
+                    .put("kind", kind).put("at", atMs)
+                journalEntries.add(entry)
+                while (journalEntries.size > 500) journalEntries.removeAt(0)
+                persistJournalLocked()
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "journal append failed: ${exactError(e)}")
+        }
+    }
+
+    @PluginMethod
+    fun drainJournal(call: PluginCall) {
+        val since = call.getInt("since")?.toLong() ?: 0L
+        try {
+            val out = JSObject()
+            val arr = JSArray()
+            var cursor = since
+            synchronized(journalLock) {
+                loadJournalLocked()
+                for (entry in journalEntries) {
+                    val seq = entry.optLong("seq", 0L)
+                    if (seq > since) {
+                        arr.put(jsFromJson(entry.toString()))
+                        if (seq > cursor) cursor = seq
+                    }
+                }
+            }
+            out.put("entries", arr).put("cursor", cursor)
+                .put("degradedReason", JSONObject.NULL)
+            call.resolve(out)
+        } catch (e: Exception) {
+            Log.w(TAG, "drainJournal failed: ${exactError(e)}")
+            call.resolve(
+                JSObject().put("entries", JSArray()).put("cursor", since)
+                    .put("degradedReason", "service_unavailable")
+                    .put("error", exactError(e))
+            )
+        }
     }
 
     private fun fingerprintFor(mac: String): String = mac.lowercase()
@@ -251,6 +351,11 @@ class PhmPlugin : Plugin() {
     @Volatile
     private var blockedSeeded = false
 
+    // Incremented on every block/unblock mutation; seeding compares its value
+    // across the summary read so a racing unblock cannot be resurrected.
+    @Volatile
+    private var blockedGeneration = 0L
+
     // Keyed by "mac|ip"; only non-empty hostnames are stored, and a hit is
     // usable only when the current ARP snapshot still maps that IP to that MAC.
     private val hostnameCache = mutableMapOf<String, String>()
@@ -262,6 +367,7 @@ class PhmPlugin : Plugin() {
      */
     private fun seedBlockedMacs(service: IPhmUserService) {
         if (blockedSeeded) return
+        val generationBefore = blockedGeneration
         try {
             val parsed = JSONObject(service.softApConfigSummary())
             if (parsed.optString("result") != "ok") return
@@ -274,7 +380,15 @@ class PhmPlugin : Plugin() {
                     found.add(match.value.lowercase())
                 }
             }
-            synchronized(cycleLock) { blockedMacs.addAll(found) }
+            synchronized(cycleLock) {
+                if (blockedGeneration != generationBefore) {
+                    // A block/unblock landed during the read: discard this stale
+                    // snapshot and retry seeding on the next cycle.
+                    Log.i(TAG, "blockedMacs seed discarded (generation changed during read)")
+                    return
+                }
+                blockedMacs.addAll(found)
+            }
             blockedSeeded = true
             Log.i(TAG, "blockedMacs seeded from live config: $found")
         } catch (e: Exception) {
@@ -424,6 +538,7 @@ class PhmPlugin : Plugin() {
                 if (!blockedMacs.contains(st.mac)) notifyListeners("clientJoined", clientToJS(st))
             }
             for (st in left) {
+                appendJournal(st.mac, "left", st.lastSeenMs)
                 notifyListeners("clientLeft", clientToJS(st))
             }
             // Presence for alert evaluation: exactly this cycle's touched set.
@@ -444,7 +559,11 @@ class PhmPlugin : Plugin() {
             val clientsRaw = snapshot.optJSONArray("clients")
             val count = clientsRaw?.length() ?: 0
             val ssid = info?.optString("ssid", "") ?: ""
+            // WifiManager AP state values: DISABLED=10, ENABLED=12 (framework-stable).
+            val apState = (snapshot.opt("stateChanged") as? JSONObject)?.optInt("state", -1) ?: -1
             val state = when {
+                apState == 10 -> "off"
+                apState == 12 -> "on"
                 info != null && ssid.isNotEmpty() -> "on"
                 callbackLive -> "on"
                 else -> "unknown"
@@ -463,6 +582,7 @@ class PhmPlugin : Plugin() {
             val running = shizukuRunningSafe()
             var granted = false
             var degradedReason: String? = null
+            var degradedError: String? = null
             if (!running) {
                 degradedReason = "shizuku_not_running"
             } else {
@@ -511,11 +631,15 @@ class PhmPlugin : Plugin() {
                         val arpJson = JSONObject(service.arpCat())
                         arpReadable = arpJson.optString("result") == "ok"
                     } catch (e: Exception) {
-                        degradedReason = "service_error: " + exactError(e)
+                        degradedReason = "service_unavailable"
+                        degradedError = exactError(e)
                         Log.w(TAG, "getCapabilities service probe failed: ${exactError(e)}")
                     }
                 } else {
-                    degradedReason = outcome
+                    degradedReason = degradedToken(outcome)
+                    if (degradedReason == "service_unavailable" && outcome != null && outcome != degradedReason) {
+                        degradedError = outcome
+                    }
                 }
             }
             val (ownIp, _) = deriveOwnApAddress()
@@ -539,6 +663,7 @@ class PhmPlugin : Plugin() {
                 .put("subnet", subnet ?: JSONObject.NULL)
                 .put("ownApAddress", ownIp ?: JSONObject.NULL)
                 .put("degradedReason", degradedReason ?: JSONObject.NULL)
+            if (degradedError != null) out.put("error", degradedError)
             Log.i(TAG, "getCapabilities bound=$serviceBound degraded=$degradedReason in ${System.currentTimeMillis() - started}ms")
             call.resolve(out)
         }
@@ -548,6 +673,7 @@ class PhmPlugin : Plugin() {
     fun getHotspotState(call: PluginCall) {
         CoroutineScope(Dispatchers.IO).launch {
             var degradedReason: String? = null
+            var degradedError: String? = null
             var state = "unknown"
             var ssid: String? = null
             var band: String? = null
@@ -564,7 +690,10 @@ class PhmPlugin : Plugin() {
                 frequencySource = info?.optString("frequencySource", "none")?.ifEmpty { "none" } ?: "none"
                 clientCount = count
             } else {
-                degradedReason = outcome
+                degradedReason = degradedToken(outcome)
+                if (degradedReason == "service_unavailable" && outcome != null && outcome != degradedReason) {
+                    degradedError = outcome
+                }
                 // Public-state fallback: reflective isWifiApEnabled on WifiManager.
                 try {
                     val wm = context.getSystemService(Context.WIFI_SERVICE) as? WifiManager
@@ -583,6 +712,7 @@ class PhmPlugin : Plugin() {
                 .put("frequencySource", frequencySource)
                 .put("clientCount", clientCount)
                 .put("degradedReason", degradedReason ?: JSONObject.NULL)
+            if (degradedError != null) out.put("error", degradedError)
             call.resolve(out)
         }
     }
@@ -596,7 +726,7 @@ class PhmPlugin : Plugin() {
         CoroutineScope(Dispatchers.IO).launch {
             val (outcome, service) = awaitService()
             if (service == null) {
-                call.resolve(JSObject().put("macs", JSArray()).put("degradedReason", outcome ?: JSONObject.NULL))
+                call.resolve(degradedObject(outcome).put("macs", JSArray()))
                 return@launch
             }
             try {
@@ -639,7 +769,7 @@ class PhmPlugin : Plugin() {
         CoroutineScope(Dispatchers.IO).launch {
             val (outcome, service) = awaitService()
             if (service == null) {
-                call.resolve(JSObject().put("clients", JSArray()).put("degradedReason", outcome ?: JSONObject.NULL))
+                call.resolve(degradedObject(outcome).put("clients", JSArray()))
                 return@launch
             }
             try {
@@ -649,7 +779,8 @@ class PhmPlugin : Plugin() {
                 Log.w(TAG, "getClients failed: ${exactError(e)}")
                 call.resolve(
                     JSObject().put("clients", JSArray())
-                        .put("degradedReason", "probe_failed: " + exactError(e))
+                        .put("degradedReason", "service_unavailable")
+                        .put("error", exactError(e))
                 )
             }
         }
@@ -661,12 +792,12 @@ class PhmPlugin : Plugin() {
             val started = System.currentTimeMillis()
             val (outcome, service) = awaitService()
             if (service == null) {
+                val degraded = degradedObject(outcome)
                 call.resolve(
-                    JSObject().put("clients", JSArray())
+                    degraded.put("clients", JSArray())
                         .put("probedAt", iso(started))
                         .put("durationMs", System.currentTimeMillis() - started)
                         .put("method", "none")
-                        .put("degradedReason", outcome ?: JSONObject.NULL)
                 )
                 return@launch
             }
@@ -693,7 +824,8 @@ class PhmPlugin : Plugin() {
                         .put("probedAt", iso(started))
                         .put("durationMs", System.currentTimeMillis() - started)
                         .put("method", "none")
-                        .put("degradedReason", "probe_failed: " + exactError(e))
+                        .put("degradedReason", "service_unavailable")
+                        .put("error", exactError(e))
                 )
             }
         }
@@ -745,7 +877,10 @@ class PhmPlugin : Plugin() {
                 }
                 val ok = svcResult == "ok" && appliedBool || svcResult == "already_blocked" || svcResult == "not_blocked"
                 if (ok) {
-                    if (add) synchronized(cycleLock) { blockedMacs.add(mac) } else synchronized(cycleLock) { blockedMacs.remove(mac) }
+                    synchronized(cycleLock) {
+                        if (add) blockedMacs.add(mac) else blockedMacs.remove(mac)
+                        blockedGeneration++
+                    }
                 }
                 val out = JSObject()
                     .put("ok", ok)
@@ -903,6 +1038,7 @@ class PhmPlugin : Plugin() {
                 android.os.Process.myUid()
             ) == PackageManager.PERMISSION_GRANTED
         for (fp in fresh) {
+            appendJournal(fp, "joined", System.currentTimeMillis())
             val entry = byFingerprint[fp]
             val mac = entry?.second ?: fp
             val ip = entry?.third
@@ -919,16 +1055,21 @@ class PhmPlugin : Plugin() {
             }
             val shortMac = mac.lowercase()
             val body = if (ip != null) "$shortMac · $ip" else shortMac
-            if (kind == "unknown") {
+            val postError = if (kind == "unknown") {
                 postAlert(fp, "Unknown device joined", body)
             } else {
                 postAlert(fp, "Device joined hotspot", body)
             }
-            Log.i(TAG, "alertDecision fp=$fp kind=$kind outcome=posted")
+            if (postError == null) {
+                Log.i(TAG, "alertDecision fp=$fp kind=$kind outcome=posted")
+            } else {
+                Log.i(TAG, "alertDecision fp=$fp kind=$kind outcome=skipped:post_failed:$postError")
+            }
         }
     }
 
-    private fun postAlert(fingerprint: String, title: String, body: String) {
+    /** Returns null on actual enqueue, else the failure exception's simple name. */
+    private fun postAlert(fingerprint: String, title: String, body: String): String? {
         try {
             val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
             nm.createNotificationChannel(
@@ -948,8 +1089,10 @@ class PhmPlugin : Plugin() {
                 .build()
             nm.notify(fingerprint.hashCode(), notification)
             Log.i(TAG, "alert posted ($title): $body")
+            return null
         } catch (e: Exception) {
             Log.w(TAG, "postAlert failed: ${exactError(e)}")
+            return e.javaClass.simpleName
         }
     }
 
@@ -990,9 +1133,10 @@ class PhmPlugin : Plugin() {
                     stopPollLoop()
                     stopFgs()
                 }
+                val degraded = degradedObject(outcome)
                 call.resolve(
-                    JSObject().put("enabled", false).put("callbackLive", false)
-                        .put("result", outcome ?: "refused").put("degradedReason", outcome ?: JSONObject.NULL)
+                    degraded.put("enabled", false).put("callbackLive", false)
+                        .put("result", outcome ?: "refused")
                 )
                 return@launch
             }
