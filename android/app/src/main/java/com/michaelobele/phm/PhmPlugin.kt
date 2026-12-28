@@ -74,16 +74,20 @@ class PhmPlugin : Plugin() {
     }
 
     /**
-     * Returns (outcome, service). Outcome is one of the spike-bridge strings
-     * "shizuku_not_running" / "permission_requested" (with requestPermission(0)
-     * fired exactly once for this call), or "refused: ...". Null outcome = bound.
+     * Returns (outcome, service). Degraded-reason mapping (the ONE mapping for
+     * every Phm return; the spike plugin keeps its own strings):
+     *  - Shizuku binder absent        -> "shizuku_not_running"
+     *  - grant missing (request sent) -> "permission_required"
+     *  - bind/service failure         -> "refused: ..." at this layer, mapped by
+     *    callers to "service_unavailable" where a reason enum is required.
+     * "not_granted" is never emitted. Null outcome = bound.
      */
     private fun awaitService(timeoutMs: Long = 10_000): Pair<String?, IPhmUserService?> {
         try {
             if (!Shizuku.pingBinder()) return "shizuku_not_running" to null
             if (Shizuku.checkSelfPermission() != PackageManager.PERMISSION_GRANTED) {
                 Shizuku.requestPermission(0)
-                return "permission_requested" to null
+                return "permission_required" to null
             }
             phmService?.let { if (it.asBinder().pingBinder()) return null to it }
             val args = Shizuku.UserServiceArgs(
@@ -196,7 +200,40 @@ class PhmPlugin : Plugin() {
     private val cycleLock = Object()
     private val clientStates = linkedMapOf<String, ClientState>()
     private val blockedMacs = mutableSetOf<String>()
+
+    @Volatile
+    private var blockedSeeded = false
+
+    // Keyed by "mac|ip"; only non-empty hostnames are stored, and a hit is
+    // usable only when the current ARP snapshot still maps that IP to that MAC.
     private val hostnameCache = mutableMapOf<String, String>()
+
+    /**
+     * Seed [blockedMacs] from the live config blocked list (service summary),
+     * so a plugin restart cannot re-emit a blocked MAC from a stale ARP row.
+     * Runs once on the first successful merge cycle / bind; retries on failure.
+     */
+    private fun seedBlockedMacs(service: IPhmUserService) {
+        if (blockedSeeded) return
+        try {
+            val parsed = JSONObject(service.softApConfigSummary())
+            if (parsed.optString("result") != "ok") return
+            val fields = parsed.optJSONArray("fields") ?: return
+            val found = mutableSetOf<String>()
+            for (i in 0 until fields.length()) {
+                val field = fields.optJSONObject(i) ?: continue
+                if (!field.optString("name").lowercase().contains("block")) continue
+                for (match in MAC_REGEX.findAll(field.optString("value", ""))) {
+                    found.add(match.value.lowercase())
+                }
+            }
+            synchronized(cycleLock) { blockedMacs.addAll(found) }
+            blockedSeeded = true
+            Log.i(TAG, "blockedMacs seeded from live config: $found")
+        } catch (e: Exception) {
+            Log.w(TAG, "blockedMacs seed failed (will retry next cycle): ${exactError(e)}")
+        }
+    }
 
     private fun clientToJS(st: ClientState): JSObject =
         JSObject()
@@ -220,9 +257,19 @@ class PhmPlugin : Plugin() {
         return byMac
     }
 
-    private fun resolveHostname(service: IPhmUserService, ip: String?, current: String): String {
+    private fun resolveHostname(
+        service: IPhmUserService,
+        mac: String,
+        ip: String?,
+        current: String,
+        arpByMac: Map<String, String>
+    ): String {
         if (ip == null) return current
-        hostnameCache[ip]?.let { return it }
+        val key = "$mac|$ip"
+        val cached = hostnameCache[key]
+        // A cached entry is usable only while this cycle's ARP snapshot still
+        // maps the IP to this MAC (guards against address reuse by another device).
+        if (cached != null && arpByMac[mac] == ip) return cached
         val hostname = try {
             val parsed = JSONObject(service.enrich(ip))
             parsed.optString("hostname", "")
@@ -230,12 +277,17 @@ class PhmPlugin : Plugin() {
             Log.w(TAG, "enrich failed for $ip: ${exactError(e)}")
             return current
         }
-        hostnameCache[ip] = hostname
-        return hostname
+        // Cache only non-empty results (keyed MAC+IP); empties retry next cycle.
+        if (hostname.isNotEmpty()) {
+            hostnameCache[key] = hostname
+            return hostname
+        }
+        return current
     }
 
     /** One merge cycle. Caller must hold no locks. Returns clients JSON array. */
     private fun runCycle(service: IPhmUserService): JSArray {
+        seedBlockedMacs(service)
         synchronized(cycleLock) {
             val now = System.currentTimeMillis()
             val snapshot = JSONObject(service.snapshot())
@@ -256,7 +308,7 @@ class PhmPlugin : Plugin() {
                     confirmed = confirmed
                 ).also { clientStates[mac] = it; joined.add(it) }
                 if (ip != null) st.ip = ip
-                st.hostname = resolveHostname(service, st.ip, st.hostname)
+                st.hostname = resolveHostname(service, mac, st.ip, st.hostname, arpByMac)
                 st.lastSeenMs = now
                 st.confirmed = confirmed
                 st.misses = 0
@@ -496,6 +548,8 @@ class PhmPlugin : Plugin() {
                 notifyListeners(
                     "probeCompleted",
                     JSObject().put("clients", clients).put("probedAt", iso(started)).put("durationMs", duration)
+                        .put("method", "shizuku-service-snapshot+arp")
+                        .put("degradedReason", JSONObject.NULL)
                 )
                 call.resolve(out)
             } catch (e: Exception) {
@@ -528,7 +582,7 @@ class PhmPlugin : Plugin() {
             if (service == null) {
                 val reason = when (outcome) {
                     "shizuku_not_running" -> "shizuku_not_running"
-                    "permission_requested" -> "permission_required"
+                    "permission_required" -> "permission_required"
                     else -> "service_unavailable"
                 }
                 call.resolve(

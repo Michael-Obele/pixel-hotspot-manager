@@ -4,6 +4,11 @@ import { registerPlugin, type PluginListenerHandle } from '@capacitor/core';
  * Product bridge (M2a). Discovery/block run in the Shizuku user service;
  * when Shizuku is unavailable every data method resolves its normal shape
  * with empty data plus a `degradedReason`. No passphrase is ever exposed.
+ *
+ * Degraded-reason mapping (the one mapping for every Phm return):
+ * "shizuku_not_running" | "permission_required" | "service_unavailable"
+ * (bind/service failure, exact text in `error`). "not_granted" is never
+ * emitted. The `probeCompleted` event payload matches `probeNow()`'s result.
  */
 
 export type HotspotStateKind = 'on' | 'off' | 'unknown';

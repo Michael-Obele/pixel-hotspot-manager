@@ -82,19 +82,15 @@ public class PhmUserService extends IPhmUserService.Stub {
         return out;
     }
 
-    // Reflective Shizuku.newProcess: private static in API 13.1.5, invoked on
-    // our own classpath. The only command ever passed is cat /proc/net/arp.
-    private static Process shizukuNewProcess(String[] cmd) throws Exception {
-        Class<?> shizuku = Class.forName("rikka.shizuku.Shizuku");
-        Method m = shizuku.getDeclaredMethod("newProcess", String[].class, String[].class, String.class);
-        m.setAccessible(true);
-        return (Process) m.invoke(null, cmd, null, null);
-    }
-
     @Override
     public String arpCat() {
         try {
-            final Process process = shizukuNewProcess(new String[]{"cat", "/proc/net/arp"});
+            // Direct exec: this process already runs as shell uid 2000, which is
+            // all the read needs. Shizuku.newProcess is NOT used here: it needs
+            // the API binder, which never arrives in the user-service process
+            // (measured "binder haven't been received"). The one approved
+            // process command, executed directly.
+            final Process process = Runtime.getRuntime().exec(new String[]{"cat", "/proc/net/arp"});
             final StringBuilder sb = new StringBuilder();
             final Exception[] readError = new Exception[1];
             Thread reader = new Thread(() -> {
@@ -176,6 +172,10 @@ public class PhmUserService extends IPhmUserService.Stub {
     private volatile JSONObject capabilityJson;
     private volatile String latestStateSummary;
     private volatile List<String> blockedConnecting = new ArrayList<>();
+    // callbackLive means "a callback has actually been delivered", not merely
+    // "registered": false until the first event arrives after (re)registration.
+    private volatile boolean firstCallbackDelivered = false;
+    private volatile int latestFrequencyMhz = -1;
 
     private void recordWatchEvent(String summary) {
         synchronized (bufferedEvents) {
@@ -228,8 +228,21 @@ public class PhmUserService extends IPhmUserService.Stub {
         }
         sb.append(')');
         String summary = sb.toString();
+        firstCallbackDelivered = true;
         recordWatchEvent(summary);
         Log.i(TAG, "SoftApCallback event: " + summary);
+        // Track the latest live frequency from any callback argument that
+        // carries one (SoftApInfo-style objects), for band derivation.
+        if (args != null) {
+            for (Object a : args) {
+                if (a == null || a instanceof List) continue;
+                Object freq = invokeNoArg(a, "getFrequency");
+                if (freq == null) freq = invokeNoArg(a, "getFrequencyMhz");
+                if (freq instanceof Number && ((Number) freq).intValue() > 0) {
+                    latestFrequencyMhz = ((Number) freq).intValue();
+                }
+            }
+        }
         String name = method.getName();
         if (name.equals("onConnectedClientsChanged") && args != null && args.length > 0 && args[0] instanceof List) {
             List<String[]> clients = new ArrayList<>();
@@ -274,10 +287,13 @@ public class PhmUserService extends IPhmUserService.Stub {
             Object sec = invokeNoArg(read.config, "getSecurityType");
             if (sec != null) info.put("securityType", sec.toString());
             Object channels = invokeNoArg(read.config, "getChannels");
+            int freqFromChannels = -1;
             if (channels != null) {
                 String dump = stringifyConfigValue(channels);
                 info.put("channels", dump);
-                // Derive band + primary frequency from the lowest channel number.
+                // Fallback frequency only: derive from the lowest channel number.
+                // (Config band hints such as getBand/getBands are never consulted:
+                // they measured wrong against the live 5805 MHz AP.)
                 try {
                     Method sizeM = channels.getClass().getMethod("size");
                     Method keyAtM = channels.getClass().getMethod("keyAt", int.class);
@@ -285,18 +301,21 @@ public class PhmUserService extends IPhmUserService.Stub {
                     int primary = Integer.MAX_VALUE;
                     for (int i = 0; i < size; i++) primary = Math.min(primary, (Integer) keyAtM.invoke(channels, i));
                     if (primary != Integer.MAX_VALUE) {
-                        int freq;
-                        String band;
-                        if (primary == 14) { freq = 2484; band = "2.4 GHz"; }
-                        else if (primary >= 1 && primary <= 13) { freq = 2407 + primary * 5; band = "2.4 GHz"; }
-                        else if (primary >= 32 && primary <= 177) { freq = 5000 + primary * 5; band = "5 GHz"; }
-                        else if (primary >= 1 && primary <= 233) { freq = 5955 + primary * 5; band = "6 GHz"; }
-                        else { freq = -1; band = "unknown"; }
-                        info.put("band", band);
-                        if (freq > 0) info.put("frequencyMhz", freq);
+                        if (primary == 14) freqFromChannels = 2484;
+                        else if (primary >= 1 && primary <= 13) freqFromChannels = 2407 + primary * 5;
+                        else if (primary >= 32 && primary <= 177) freqFromChannels = 5000 + primary * 5;
+                        else if (primary >= 1 && primary <= 233) freqFromChannels = 5955 + primary * 5;
                     }
                 } catch (Exception ignored) {
                 }
+            }
+            // Derivation order: live callback frequency wins; config channels are
+            // only a fallback. Band label always derives from the chosen frequency.
+            int freq = latestFrequencyMhz > 0 ? latestFrequencyMhz : freqFromChannels;
+            if (freq > 0) {
+                info.put("frequencyMhz", freq);
+                info.put("frequencySource", latestFrequencyMhz > 0 ? "callbackSoftApInfo" : "configChannels");
+                info.put("band", freq >= 5925 ? "6 GHz" : freq >= 4900 ? "5 GHz" : "2.4 GHz");
             }
             Object hidden = invokeNoArg(read.config, "isHiddenSsid");
             if (hidden != null) info.put("hiddenSsid", hidden.toString());
@@ -311,7 +330,7 @@ public class PhmUserService extends IPhmUserService.Stub {
             if (watching) {
                 JSONObject out = baseResult("already_watching");
                 try {
-                    out.put("callbackLive", true);
+                    out.put("callbackLive", firstCallbackDelivered);
                     out.put("capability", capabilityJson == null ? JSONObject.NULL : capabilityJson);
                 } catch (JSONException ignored) {
                 }
@@ -401,7 +420,7 @@ public class PhmUserService extends IPhmUserService.Stub {
                     }
                 }
                 JSONObject out = baseResult("registered");
-                out.put("callbackLive", true);
+                out.put("callbackLive", firstCallbackDelivered);
                 out.put("capability", capabilityJson == null ? JSONObject.NULL : capabilityJson);
                 out.put("methodTried", signatureOf(registerMethod));
                 out.put("interfaceClass", callbackIface.getName());
@@ -462,6 +481,13 @@ public class PhmUserService extends IPhmUserService.Stub {
             watchExecutor = null;
             latestClients = new ArrayList<>();
             blockedConnecting = new ArrayList<>();
+            // Hygiene: no stale capability/state/error survives a stop; the next
+            // start reports callbackLive=false until a fresh delivery arrives.
+            capabilityJson = null;
+            latestStateSummary = null;
+            watchError = null;
+            firstCallbackDelivered = false;
+            latestFrequencyMhz = -1;
             JSONObject out = baseResult("stopped");
             try {
                 out.put("callbackLive", false);
@@ -480,7 +506,7 @@ public class PhmUserService extends IPhmUserService.Stub {
         }
         JSONObject out = baseResult("ok");
         try {
-            out.put("callbackLive", watching);
+            out.put("callbackLive", watching && firstCallbackDelivered);
             JSONArray clients = new JSONArray();
             for (String[] pair : latestClients) {
                 JSONObject c = new JSONObject();
