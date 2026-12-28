@@ -223,7 +223,11 @@
 			value={settings?.themeMode ?? 'system'}
 			aria-label="Theme mode"
 			onchange={(e) => {
-				const value = (e as CustomEvent<{ value: string | null }>).detail?.value;
+				// Element change detail for single-select is scalar
+				// (value[0] ?? null in elements' spec), but normalize arrays
+				// defensively in case the raw payload array ever surfaces.
+				const raw = (e as CustomEvent<{ value: string | string[] | null }>).detail?.value;
+				const value = Array.isArray(raw) ? raw[0] : raw;
 				if (value === 'system' || value === 'light' || value === 'dark') void setTheme(value);
 			}}
 		>

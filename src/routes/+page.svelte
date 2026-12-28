@@ -169,6 +169,7 @@
 			console.warn('refresh failed', e);
 			degradedReason = 'service_unavailable';
 			currentClients = [];
+			setPresence([]);
 		} finally {
 			probing = false;
 			loading = false;
@@ -196,6 +197,7 @@
 			console.warn('poll failed', e);
 			degradedReason = 'service_unavailable';
 			currentClients = [];
+			setPresence([]);
 		} finally {
 			refreshInFlight = false;
 			await reconcileJournal();
