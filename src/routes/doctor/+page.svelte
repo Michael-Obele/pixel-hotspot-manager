@@ -237,6 +237,7 @@
 		</SegmentedButton>
 		<p class="subtle">Probe interval: {INTERVALS[sliderIndex]}s</p>
 		<Slider
+			class="interval-slider"
 			min={0}
 			max={3}
 			step={1}
@@ -307,5 +308,11 @@
 		flex-direction: column;
 		gap: 8px;
 		align-items: flex-start;
+	}
+	/* The slider host is a flex item under align-items:flex-start and would
+	   shrink-to-fit; the package expects a block host at content width. */
+	:global(.interval-slider) {
+		display: block;
+		width: 100%;
 	}
 </style>

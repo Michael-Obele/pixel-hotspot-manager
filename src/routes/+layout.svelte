@@ -131,7 +131,7 @@
 	<Scaffold layout="single-pane">
 		{#snippet top()}
 			{#if !showOnboarding}
-				<TopAppBar headline={title}>
+				<TopAppBar headline={title} style="--mtrl-top-app-bar-position: relative">
 					{#snippet leading()}
 						{#if isSubroute}
 							<IconButton aria-label="Back" onclick={() => goBack()}>
