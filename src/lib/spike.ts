@@ -71,6 +71,9 @@ export interface ShizukuServiceResult {
 	blockedGetter?: string;
 	blockedSetter?: string;
 	setSource?: string;
+	appliedVia?: string;
+	packageArg?: string;
+	configPackageArg?: string;
 	events?: string[];
 	methods?: ShizukuMethodInfo[];
 	count?: number;

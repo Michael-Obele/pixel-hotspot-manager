@@ -499,13 +499,20 @@ public class SpikeUserService extends ISpikeUserService.Stub {
         Object config;
         String source;
         String error;
+        String packageArg;
     }
 
     private static class SoftApConfigWrite {
         Object rawReturn;
         String source;
         String error;
+        String packageArg;
     }
+
+    // The user-service process runs as shell uid 2000; the wifi service verifies
+    // package-to-uid ownership, so binder calls must attribute com.android.shell
+    // (delta-app prior art), not our app package.
+    private static final String SHELL_PACKAGE = "com.android.shell";
 
     private static List<Method> allMethodsDedup(Class<?> cls) {
         return dedupMethods(cls.getMethods(), cls.getDeclaredMethods());
@@ -546,13 +553,25 @@ public class SpikeUserService extends ISpikeUserService.Stub {
             Object binder = wifiManagerBinder();
             Class<?> iface = resolveIWifiManagerInterface();
             for (Method m : allMethodsDedup(iface)) {
-                if (!m.getName().equals("getSoftApConfiguration") || m.getParameterCount() != 0) continue;
+                if (!m.getName().equals("getSoftApConfiguration")) continue;
+                // Binder signature may take a package argument: attribute the shell uid.
+                Object[] readArgs;
+                String readPkg = null;
+                if (m.getParameterCount() == 0) {
+                    readArgs = new Object[0];
+                } else if (m.getParameterCount() == 1 && m.getParameterTypes()[0] == String.class) {
+                    readPkg = SHELL_PACKAGE;
+                    readArgs = new Object[]{SHELL_PACKAGE};
+                } else {
+                    continue;
+                }
                 try {
                     m.setAccessible(true);
-                    Object config = m.invoke(binder);
+                    Object config = m.invoke(binder, readArgs);
                     if (config != null) {
                         read.config = config;
                         read.source = "IWifiManager.getSoftApConfiguration";
+                        read.packageArg = readPkg;
                         return read;
                     }
                     errors.add("IWifiManager.getSoftApConfiguration returned null");
@@ -582,6 +601,7 @@ public class SpikeUserService extends ISpikeUserService.Stub {
                     errors.add("WifiManager.setSoftApConfiguration unsupported signature: " + signatureOf(m));
                     continue;
                 }
+                write.packageArg = pkg;
                 try {
                     m.setAccessible(true);
                     write.rawReturn = m.invoke(wm, args);
@@ -598,11 +618,14 @@ public class SpikeUserService extends ISpikeUserService.Stub {
             for (Method m : allMethodsDedup(iface)) {
                 if (!m.getName().equals("setSoftApConfiguration") || m.getParameterCount() == 0
                         || m.getParameterCount() > 2) continue;
-                Object[] args = buildSetConfigArgs(m, config, pkg);
+                // Binder path attributes the shell uid's own package: the wifi
+                // service rejects our app package from uid 2000 (measured).
+                Object[] args = buildSetConfigArgs(m, config, SHELL_PACKAGE);
                 if (args == null) {
                     errors.add("IWifiManager.setSoftApConfiguration unsupported signature: " + signatureOf(m));
                     continue;
                 }
+                write.packageArg = SHELL_PACKAGE;
                 try {
                     m.setAccessible(true);
                     write.rawReturn = m.invoke(binder, args);
@@ -725,6 +748,7 @@ public class SpikeUserService extends ISpikeUserService.Stub {
         JSONObject out = baseResult("ok");
         try {
             out.put("configSource", read.source);
+            if (read.packageArg != null) out.put("configPackageArg", read.packageArg);
             out.put("configClass", read.config.getClass().getName());
             out.put("fields", fields);
             if (jsonGuard != null) out.put("warning", exactError(jsonGuard));
@@ -873,11 +897,15 @@ public class SpikeUserService extends ISpikeUserService.Stub {
                 out.put("result", "refused");
                 out.put("error", write.error);
                 out.put("applied", false);
+                out.put("appliedVia", "none");
+                if (write.packageArg != null) out.put("packageArg", write.packageArg);
             } else {
                 out.put("result", "ok");
                 out.put("applied", write.rawReturn instanceof Boolean ? write.rawReturn : String.valueOf(write.rawReturn));
                 if (write.rawReturn instanceof Boolean) out.put("appliedRaw", write.rawReturn);
                 out.put("setSource", write.source);
+                out.put("appliedVia", write.source);
+                if (write.packageArg != null) out.put("packageArg", write.packageArg);
             }
             out.put("mac", macNorm);
             out.put("blockedCount", newList.size());
