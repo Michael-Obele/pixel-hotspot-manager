@@ -20,7 +20,6 @@ jobs:
     runs-on: ubuntu-latest
     environment: release
     env:
-      PHM_KEYSTORE_PATH: ${{ runner.temp }}/phm-release.keystore
       PHM_KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
       PHM_KEY_STORE_PASSWORD: ${{ secrets.KEY_STORE_PASSWORD }}
       PHM_KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
@@ -53,8 +52,8 @@ jobs:
           [ -n "$PHM_KEY_ALIAS" ] || fail "KEY_ALIAS secret is empty. See docs/release-signing.md."
           [ -n "$PHM_KEY_STORE_PASSWORD" ] || fail "KEY_STORE_PASSWORD secret is empty. See docs/release-signing.md."
           [ -n "$PHM_KEY_PASSWORD" ] || fail "KEY_PASSWORD secret is empty. See docs/release-signing.md."
-          echo "$KEYSTORE_BASE64" | base64 -d > "$PHM_KEYSTORE_PATH"
-          keytool -list -keystore "$PHM_KEYSTORE_PATH" -storepass "$PHM_KEY_STORE_PASSWORD" -alias "$PHM_KEY_ALIAS" >/dev/null \
+          echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/phm-release.keystore"
+          keytool -list -keystore "$RUNNER_TEMP/phm-release.keystore" -storepass "$PHM_KEY_STORE_PASSWORD" -alias "$PHM_KEY_ALIAS" >/dev/null \
             || fail "Decoded keystore does not open with KEY_STORE_PASSWORD/KEY_ALIAS. Re-encode the keystore (see docs/release-signing.md)."
 
       - name: Install JS dependencies
@@ -68,7 +67,9 @@ jobs:
 
       - name: Build signed release APK
         working-directory: android
-        run: ./gradlew :app:assembleRelease
+        run: |
+          export PHM_KEYSTORE_PATH="$RUNNER_TEMP/phm-release.keystore"
+          ./gradlew :app:assembleRelease
 
       - name: Verify APK signature (never debug)
         run: |
