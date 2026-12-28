@@ -1,6 +1,6 @@
 <script lang="ts">
 	import { goto } from '$app/navigation';
-	import { Chip, List, ListItem } from 'material/svelte';
+	import { Chip, Chips, List, ListItem } from 'material/svelte';
 	import { db, type DeviceRecord, type SessionRecord } from '#lib/stores.js';
 	import { rowKeydown } from '#lib/rows.js';
 
@@ -62,18 +62,24 @@
 
 <main>
 
-	<div class="filters" role="group" aria-label="Filter by device">
-		<Chip value="all" selected={selected === 'all'} onclick={() => (selected = 'all')}>All</Chip>
+	<Chips
+		class="filter-chips"
+		value={selected}
+		selection="single"
+		aria-label="Filter by device"
+		onchange={(e) => {
+			const raw = (e as CustomEvent<{ value: string | string[] | null }>).detail?.value;
+			const value = Array.isArray(raw) ? raw[0] : raw;
+			if (value) selected = value;
+		}}
+	>
+		<Chip value="all" selected={selected === 'all'}>All</Chip>
 		{#each devices as device (device.fingerprint)}
-			<Chip
-				value={device.fingerprint}
-				selected={selected === device.fingerprint}
-				onclick={() => (selected = device.fingerprint)}
-			>
+			<Chip value={device.fingerprint} selected={selected === device.fingerprint}>
 				{deviceLabel(device.fingerprint)}
 			</Chip>
 		{/each}
-	</div>
+	</Chips>
 
 	{#if liveSessions.loading}
 		<p class="subtle">Loading history…</p>
@@ -108,10 +114,11 @@
 		flex-direction: column;
 		gap: 16px;
 	}
-	.filters {
-		display: flex;
-		flex-wrap: wrap;
-		gap: 8px;
+	/* Package chip height is a fixed 32px with no height token; zoom (a real
+	   Chromium layout scale) brings the rendered pill to the 40px tap target. */
+	:global(.filter-chips) {
+		zoom: 1.25;
+		min-height: 40px;
 	}
 	.subtle {
 		color: var(--mtrl-sys-color-on-surface-variant);
