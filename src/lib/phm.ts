@@ -55,6 +55,7 @@ export interface PhmClient {
 	mac: string;
 	ip: string | null;
 	hostname: string;
+	hostnameSource?: string;
 	firstSeenAt: string;
 	lastSeenAt: string;
 	confirmed: boolean;
@@ -209,6 +210,7 @@ export const clientSchema = v.looseObject({
 	mac: v.string(),
 	ip: nullableString,
 	hostname: v.string(),
+	hostnameSource: v.optional(v.picklist(['mdns', 'reverse_dns', ''])),
 	firstSeenAt: v.string(),
 	lastSeenAt: v.string(),
 	confirmed: v.boolean()

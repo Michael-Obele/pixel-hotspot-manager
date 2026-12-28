@@ -37,6 +37,26 @@
 
 	const connectedFingerprints = $derived(new Set(currentClients.map((c) => c.fingerprint)));
 
+	async function fetchBlockedSet(): Promise<Set<string>> {
+		try {
+			const result = await Phm.getBlockedMacs();
+			return result.degradedReason
+				? new Set()
+				: new Set(result.macs.map((m) => m.toLowerCase()));
+		} catch {
+			return new Set();
+		}
+	}
+
+	function suspectSuffix(client: PhmClient): string {
+		const suspectOf = deviceFor(client)?.suspectOf;
+		if (!suspectOf) return '';
+		const target = storeDevices.find((d) => d.fingerprint === suspectOf);
+		if (!target) return '';
+		const name = target.displayName || target.vendor || target.fingerprint.slice(0, 8);
+		return ` · Possible return of ${name}`;
+	}
+
 	function deviceFor(client: PhmClient): DeviceRecord | undefined {
 		return storeDevices.find((d) => d.fingerprint === client.fingerprint);
 	}
@@ -138,7 +158,7 @@
 			degradedReason = probe.degradedReason ?? caps.degradedReason ?? state.degradedReason;
 			if (!probe.degradedReason) {
 				currentClients = probe.clients;
-				await upsertSeenClients(probe.clients);
+				await upsertSeenClients(probe.clients, undefined, await fetchBlockedSet());
 			} else {
 				currentClients = [];
 			}
@@ -164,7 +184,7 @@
 			degradedReason = probe.degradedReason ?? state.degradedReason;
 			if (!probe.degradedReason) {
 				currentClients = probe.clients;
-				await upsertSeenClients(probe.clients);
+				await upsertSeenClients(probe.clients, undefined, await fetchBlockedSet());
 			} else {
 				currentClients = [];
 			}
@@ -344,7 +364,7 @@
 							onclick={() => goto(`/device/${encodeURIComponent(client.fingerprint)}`)}
 							onkeydown={(event) => rowKeydown(event, client.fingerprint)}
 							headline={headlineFor(client)}
-							supportingText={`${client.ip ?? 'no IP'} · ${deviceFor(client)?.vendor || vendorForMac(client.mac)} · seen ${relativeTime(client.lastSeenAt)}`}
+							supportingText={`${client.ip ?? 'no IP'} · ${deviceFor(client)?.vendor || vendorForMac(client.mac)} · seen ${relativeTime(client.lastSeenAt)}${suspectSuffix(client)}`}
 							leadingAvatar={initialsFor(headlineFor(client))}
 						/>
 					{/each}

@@ -3,7 +3,7 @@
 	import { goto } from '$app/navigation';
 	import { page } from '$app/state';
 	import * as v from 'valibot';
-	import { Button, Dialog, IconButton, List, ListItem, Snackbar, TextField } from 'material/svelte';
+	import { Button, Card, Dialog, IconButton, List, ListItem, Snackbar, TextField } from 'material/svelte';
 	import { Phm, PhmValidated, syncWatchConfig, type PhmClient } from '#lib/phm.js';
 	import {
 		db,
@@ -53,6 +53,13 @@
 	function showSnack(message: string) {
 		snackbarMessage = message;
 		snackbarOpen = true;
+	}
+
+	function suspectName(): string {
+		const target = ((live.current ?? []) as unknown as DeviceRecord[]).find(
+			(d) => d.fingerprint === device?.suspectOf
+		);
+		return target?.displayName || target?.vendor || device?.suspectOf?.slice(0, 8) || 'a blocked device';
 	}
 
 	function relativeTime(iso: string): string {
@@ -119,7 +126,7 @@
 			const result = await PhmValidated.probeNow();
 			if (!result.degradedReason) {
 				currentClient = result.clients.find((c) => c.fingerprint === fp);
-				await upsertSeenClients(result.clients);
+				await upsertSeenClients(result.clients, undefined, new Set(blockedMacs.map((m) => m.toLowerCase())));
 			} else {
 				currentClient = undefined;
 			}
@@ -268,6 +275,19 @@
 			</List>
 		</section>
 
+		{#if device.suspectOf && !isBlocked}
+			<section aria-label="Possible return">
+				<Card>
+					<div class="banner-body">
+						<p>
+							Possible return of {suspectName()}
+						</p>
+						<Button onclick={() => (confirmOpen = true)}>Block this device</Button>
+					</div>
+				</Card>
+			</section>
+		{/if}
+
 		<section aria-label="Connection history">
 			<h2>Connection history</h2>
 			{#if sessionsError}
@@ -344,6 +364,13 @@
 	}
 	.subtle {
 		color: var(--mtrl-sys-color-on-surface-variant);
+	}
+	.banner-body {
+		padding: 16px;
+		display: flex;
+		flex-direction: column;
+		gap: 8px;
+		align-items: flex-start;
 	}
 	.actions {
 		display: flex;

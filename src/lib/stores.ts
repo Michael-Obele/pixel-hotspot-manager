@@ -23,6 +23,8 @@ export type DeviceRecord = {
 	lastSeenAt: string;
 	known: boolean;
 	notes: string;
+	/** Fingerprint of a blocked/known device this may be a rotation return of. */
+	suspectOf?: string;
 };
 
 export type SessionRecord = {
@@ -124,7 +126,8 @@ export function mergeDeviceRecord(
 		firstSeenAt: existing?.firstSeenAt ?? client.firstSeenAt ?? nowIso,
 		lastSeenAt: client.lastSeenAt ?? nowIso,
 		known: existing?.known ?? false,
-		notes: existing?.notes ?? ''
+		notes: existing?.notes ?? '',
+		suspectOf: existing?.suspectOf
 	};
 }
 
@@ -151,26 +154,46 @@ let upsertChain: Promise<void> = Promise.resolve();
 
 export function upsertSeenClients(
 	clients: SeenClient[],
-	nowIso: string = new Date().toISOString()
+	nowIso: string = new Date().toISOString(),
+	blockedMacs: ReadonlySet<string> = new Set()
 ): Promise<void> {
-	const run = upsertChain.then(() => upsertSeenClientsInner(clients, nowIso));
+	const run = upsertChain.then(() => upsertSeenClientsInner(clients, nowIso, blockedMacs));
 	upsertChain = run.catch(() => {});
 	return run;
 }
 
 async function upsertSeenClientsInner(
 	clients: SeenClient[],
-	nowIso: string
+	nowIso: string,
+	blockedMacs: ReadonlySet<string> = new Set()
 ): Promise<void> {
 	const seenFingerprints = new Set<string>();
 	const byFingerprint = new Map<string, DeviceRecord>();
 	for (const device of (await db.devices.getAll()) as unknown as DeviceRecord[]) {
 		byFingerprint.set(device.fingerprint, device);
 	}
+	const blockedSet = new Set([...blockedMacs].map((m) => m.toLowerCase()));
 	for (const client of clients) {
 		if (!client.fingerprint || !client.mac) continue;
 		seenFingerprints.add(client.fingerprint);
-		const merged = mergeDeviceRecord(byFingerprint.get(client.fingerprint), client, nowIso);
+		const existing = byFingerprint.get(client.fingerprint);
+		const merged = mergeDeviceRecord(existing, client, nowIso);
+		// Rotation-suspect linking (M9): a NEW fingerprint with a non-empty
+		// hostname that exactly matches (case-insensitive) a blocked or known
+		// device's hostname is flagged as a possible return of that device.
+		// Never auto-clears, never auto-blocks; empty hostnames never link.
+		if (!existing && merged.hostname) {
+			const candidates = [...byFingerprint.values()]
+				.filter(
+					(o) =>
+						o.fingerprint !== merged.fingerprint &&
+						o.hostname &&
+						o.hostname.toLowerCase() === merged.hostname.toLowerCase() &&
+						(blockedSet.has(o.fingerprint.toLowerCase()) || o.known)
+				)
+				.sort((a, b) => a.fingerprint.localeCompare(b.fingerprint));
+			if (candidates[0]) merged.suspectOf = candidates[0].fingerprint;
+		}
 		byFingerprint.set(client.fingerprint, merged);
 		await db.devices.put(merged);
 	}

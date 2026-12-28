@@ -419,6 +419,7 @@ class PhmPlugin : Plugin() {
         val mac: String,
         var ip: String?,
         var hostname: String,
+        var hostnameSource: String = "",
         val firstSeenMs: Long,
         var lastSeenMs: Long,
         var confirmed: Boolean,
@@ -437,9 +438,10 @@ class PhmPlugin : Plugin() {
     @Volatile
     private var blockedGeneration = 0L
 
-    // Keyed by "mac|ip"; only non-empty hostnames are stored, and a hit is
-    // usable only when the current ARP snapshot still maps that IP to that MAC.
-    private val hostnameCache = mutableMapOf<String, String>()
+    // Keyed by "mac|ip" -> (hostname, source); only non-empty hostnames are
+    // stored, and a hit is usable only when the current ARP snapshot still
+    // maps that IP to that MAC.
+    private val hostnameCache = mutableMapOf<String, Pair<String, String>>()
 
     /**
      * Seed [blockedMacs] from the live config blocked list (service summary),
@@ -483,6 +485,7 @@ class PhmPlugin : Plugin() {
             .put("mac", st.mac)
             .put("ip", st.ip ?: JSONObject.NULL)
             .put("hostname", st.hostname)
+            .put("hostnameSource", st.hostnameSource)
             .put("firstSeenAt", iso(st.firstSeenMs))
             .put("lastSeenAt", iso(st.lastSeenMs))
             .put("confirmed", st.confirmed)
@@ -527,27 +530,29 @@ class PhmPlugin : Plugin() {
         mac: String,
         ip: String?,
         current: String,
+        currentSource: String,
         arpByMac: Map<String, String>
-    ): String {
-        if (ip == null) return current
+    ): Pair<String, String> {
+        if (ip == null) return current to currentSource
         val key = "$mac|$ip"
         val cached = hostnameCache[key]
         // A cached entry is usable only while this cycle's ARP snapshot still
         // maps the IP to this MAC (guards against address reuse by another device).
         if (cached != null && arpByMac[mac] == ip) return cached
-        val hostname = try {
-            val parsed = JSONObject(service.enrich(ip))
-            parsed.optString("hostname", "")
+        val parsed = try {
+            JSONObject(service.enrich(ip))
         } catch (e: Exception) {
             Log.w(TAG, "enrich failed for $ip: ${exactError(e)}")
-            return current
+            return current to currentSource
         }
+        val hostname = parsed.optString("hostname", "")
+        val source = parsed.optString("source", "")
         // Cache only non-empty results (keyed MAC+IP); empties retry next cycle.
         if (hostname.isNotEmpty()) {
-            hostnameCache[key] = hostname
-            return hostname
+            hostnameCache[key] = hostname to source
+            return hostname to source
         }
-        return current
+        return current to currentSource
     }
 
     /** One merge cycle. Caller must hold no locks. Returns clients JSON array. */
@@ -575,7 +580,10 @@ class PhmPlugin : Plugin() {
                     confirmed = confirmed
                 ).also { clientStates[mac] = it; joined.add(it) }
                 if (ip != null) st.ip = ip
-                st.hostname = resolveHostname(service, mac, st.ip, st.hostname, arpByMac)
+                val (resolvedHost, resolvedSource) =
+                    resolveHostname(service, mac, st.ip, st.hostname, st.hostnameSource, arpByMac)
+                st.hostname = resolvedHost
+                st.hostnameSource = resolvedSource
                 st.lastSeenMs = now
                 st.confirmed = confirmed
                 st.misses = 0

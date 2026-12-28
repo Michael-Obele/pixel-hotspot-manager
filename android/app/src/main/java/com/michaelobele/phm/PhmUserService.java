@@ -18,8 +18,15 @@ import java.lang.reflect.InvocationHandler;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
+import java.net.DatagramPacket;
+import java.net.DatagramSocket;
+import java.net.MulticastSocket;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.net.NetworkInterface;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.ExecutorService;
@@ -173,6 +180,19 @@ public class PhmUserService extends IPhmUserService.Stub {
     private volatile String latestStateSummary;
     private volatile int latestStateValue = -1;
     private volatile List<String> blockedConnecting = new ArrayList<>();
+
+    // Passive mDNS listener (listen-only; never sends packets).
+    private volatile MulticastSocket mdnsSocket;
+    private volatile Thread mdnsThread;
+    private volatile String mdnsState = "stopped";
+    private volatile String mdnsInterfaceName;
+    private static class MdnsEntry {
+        String hostname;
+        long atMs;
+    }
+
+    // ip -> entry, insertion-ordered, capped at 256 (oldest evicted).
+    private final LinkedHashMap<String, MdnsEntry> mdnsMap = new LinkedHashMap<>();
     // callbackLive means "a callback has actually been delivered", not merely
     // "registered": false until the first event arrives after (re)registration.
     private volatile boolean firstCallbackDelivered = false;
@@ -278,6 +298,247 @@ public class PhmUserService extends IPhmUserService.Stub {
             }
             blockedConnecting = blocked;
         }
+    }
+
+    private NetworkInterface resolveSoftApInterface() {
+        try {
+            java.util.Enumeration<NetworkInterface> ifaces = NetworkInterface.getNetworkInterfaces();
+            String[] preferred = {"ap_br_wlan2"};
+            List<NetworkInterface> all = new ArrayList<>();
+            while (ifaces != null && ifaces.hasMoreElements()) all.add(ifaces.nextElement());
+            for (String name : preferred) {
+                for (NetworkInterface ni : all) {
+                    if (ni.getName().equals(name)) return ni;
+                }
+            }
+            for (NetworkInterface ni : all) {
+                String n = ni.getName().toLowerCase(Locale.ROOT);
+                if (n.startsWith("ap_") || n.startsWith("swlan") || n.contains("_ap_")) return ni;
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "SoftAP interface resolution failed: " + exactError(e));
+        }
+        return null;
+    }
+
+    private void startMdnsListener() {
+        try {
+            MulticastSocket socket = new MulticastSocket(null);
+            socket.setReuseAddress(true);
+            socket.bind(new InetSocketAddress("0.0.0.0", 5353));
+            NetworkInterface iface = resolveSoftApInterface();
+            InetAddress group = InetAddress.getByName("224.0.0.251");
+            InetSocketAddress groupAddr = new InetSocketAddress(group, 5353);
+            if (iface != null) {
+                socket.joinGroup(groupAddr, iface);
+                mdnsInterfaceName = iface.getName();
+            } else {
+                NetworkInterface fallback = null;
+                java.util.Enumeration<NetworkInterface> ifaces = NetworkInterface.getNetworkInterfaces();
+                while (ifaces != null && ifaces.hasMoreElements()) {
+                    NetworkInterface ni = ifaces.nextElement();
+                    try {
+                        if (ni.isUp() && ni.supportsMulticast()) {
+                            fallback = ni;
+                            break;
+                        }
+                    } catch (Exception ignored) {
+                    }
+                }
+                socket.joinGroup(groupAddr, fallback);
+                mdnsInterfaceName = fallback != null ? fallback.getName() : "default";
+            }
+            mdnsSocket = socket;
+            mdnsState = "listening";
+            Thread thread = new Thread(() -> mdnsLoop(socket), "phm-mdns");
+            thread.setDaemon(true);
+            mdnsThread = thread;
+            thread.start();
+            Log.i(TAG, "mDNS listener listening on interface " + mdnsInterfaceName);
+        } catch (Exception e) {
+            mdnsState = "unavailable:" + exactError(e);
+            Log.w(TAG, "mDNS listener unavailable: " + exactError(e));
+            try {
+                if (mdnsSocket != null) mdnsSocket.close();
+            } catch (Exception ignored) {
+            }
+            mdnsSocket = null;
+            mdnsThread = null;
+        }
+    }
+
+    private void stopMdnsListener() {
+        MulticastSocket socket = mdnsSocket;
+        mdnsSocket = null;
+        mdnsState = "stopped";
+        if (socket != null) {
+            try {
+                socket.close();
+            } catch (Exception ignored) {
+            }
+        }
+        Thread thread = mdnsThread;
+        mdnsThread = null;
+        if (thread != null) {
+            try {
+                thread.join(2000);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        }
+        Log.i(TAG, "mDNS listener stopped");
+    }
+
+    private void mdnsLoop(MulticastSocket socket) {
+        byte[] buffer = new byte[65535];
+        while (!socket.isClosed()) {
+            DatagramPacket packet = new DatagramPacket(buffer, buffer.length);
+            try {
+                socket.receive(packet);
+            } catch (Exception e) {
+                if (socket.isClosed()) break;
+                Log.w(TAG, "mDNS receive failed: " + exactError(e));
+                continue;
+            }
+            try {
+                parseMdnsMessage(packet.getData(), packet.getOffset(), packet.getLength());
+            } catch (Exception e) {
+                // Malformed packets are skipped; never throw past the thread.
+                Log.w(TAG, "mDNS parse skipped malformed packet: " + exactError(e));
+            }
+        }
+    }
+
+    private static int u16(byte[] data, int off) {
+        return ((data[off] & 0xff) << 8) | (data[off + 1] & 0xff);
+    }
+
+    /** Reads a (possibly compressed) DNS name. Returns {name, nextOffset}. */
+    private static String[] readDnsName(byte[] data, int off, int end) {
+        StringBuilder sb = new StringBuilder();
+        int pos = off;
+        int next = -1;
+        int jumps = 0;
+        while (pos < end) {
+            int len = data[pos] & 0xff;
+            if (len == 0) {
+                if (next < 0) next = pos + 1;
+                break;
+            }
+            if ((len & 0xc0) == 0xc0) {
+                if (pos + 1 >= end) break;
+                int target = ((len & 0x3f) << 8) | (data[pos + 1] & 0xff);
+                if (next < 0) next = pos + 2;
+                if (++jumps > 128 || target >= end) break;
+                pos = target;
+                continue;
+            }
+            if (len > 63 || pos + 1 + len > end) break;
+            for (int i = 0; i < len; i++) {
+                sb.append((char) (data[pos + 1 + i] & 0xff));
+            }
+            sb.append('.');
+            pos += 1 + len;
+        }
+        String name = sb.toString();
+        if (name.endsWith(".")) name = name.substring(0, name.length() - 1);
+        return new String[]{name, String.valueOf(next < 0 ? pos : next)};
+    }
+
+    private static String normalizeMdnsName(String name) {
+        String n = name.toLowerCase(Locale.ROOT);
+        if (n.endsWith(".local")) n = n.substring(0, n.length() - 6);
+        return n;
+    }
+
+    private void recordMdns(String ip, String ownerName) {
+        String hostname = normalizeMdnsName(ownerName);
+        if (hostname.isEmpty()) return;
+        synchronized (mdnsMap) {
+            MdnsEntry entry = mdnsMap.get(ip);
+            if (entry == null) {
+                entry = new MdnsEntry();
+                mdnsMap.put(ip, entry);
+            }
+            entry.hostname = hostname;
+            entry.atMs = System.currentTimeMillis();
+            while (mdnsMap.size() > 256) {
+                String eldest = mdnsMap.keySet().iterator().next();
+                mdnsMap.remove(eldest);
+            }
+        }
+    }
+
+    private void parseMdnsMessage(byte[] data, int offset, int length) {
+        int end = offset + length;
+        if (length < 12) return;
+        int qd = u16(data, offset + 4);
+        int an = u16(data, offset + 6);
+        int ns = u16(data, offset + 8);
+        int ar = u16(data, offset + 10);
+        int pos = offset + 12;
+        for (int i = 0; i < qd; i++) {
+            String[] name = readDnsName(data, pos, end);
+            pos = Integer.parseInt(name[1]);
+            if (pos + 4 > end) return;
+            pos += 4;
+        }
+        int records = an + ns + ar;
+        for (int i = 0; i < records; i++) {
+            String[] owner = readDnsName(data, pos, end);
+            pos = Integer.parseInt(owner[1]);
+            if (pos + 10 > end) return;
+            int type = u16(data, pos);
+            int rdlen = u16(data, pos + 8);
+            int rdata = pos + 10;
+            if (rdata + rdlen > end) return;
+            if (type == 1 && rdlen == 4) {
+                String ip = (data[rdata] & 0xff) + "." + (data[rdata + 1] & 0xff) + "."
+                        + (data[rdata + 2] & 0xff) + "." + (data[rdata + 3] & 0xff);
+                recordMdns(ip, owner[0]);
+            } else if (type == 28 && rdlen == 16) {
+                StringBuilder sb = new StringBuilder();
+                for (int j = 0; j < 16; j += 2) {
+                    if (j > 0) sb.append(':');
+                    sb.append(Integer.toHexString(((data[rdata + j] & 0xff) << 8) | (data[rdata + j + 1] & 0xff)));
+                }
+                recordMdns(sb.toString(), owner[0]);
+            }
+            // PTR (12) and others: parsed for bounds only; host->IP facts come
+            // exclusively from A/AAAA records above.
+            pos = rdata + rdlen;
+        }
+    }
+
+    private String freshMdnsHostname(String ip) {
+        synchronized (mdnsMap) {
+            MdnsEntry entry = mdnsMap.get(ip);
+            if (entry == null) return null;
+            if (System.currentTimeMillis() - entry.atMs > 600_000) return null;
+            return entry.hostname;
+        }
+    }
+
+    private JSONObject mdnsSnapshotJson() {
+        JSONObject mdns = new JSONObject();
+        long now = System.currentTimeMillis();
+        try {
+            mdns.put("state", mdnsState);
+            mdns.put("interface", mdnsInterfaceName == null ? JSONObject.NULL : mdnsInterfaceName);
+            JSONArray entries = new JSONArray();
+            synchronized (mdnsMap) {
+                for (java.util.Map.Entry<String, MdnsEntry> e : mdnsMap.entrySet()) {
+                    JSONObject row = new JSONObject();
+                    row.put("ip", e.getKey());
+                    row.put("hostname", e.getValue().hostname);
+                    row.put("ageSeconds", (now - e.getValue().atMs) / 1000);
+                    entries.put(row);
+                }
+            }
+            mdns.put("entries", entries);
+        } catch (JSONException ignored) {
+        }
+        return mdns;
     }
 
     private JSONObject softApInfoJson() {
@@ -423,6 +684,7 @@ public class PhmUserService extends IPhmUserService.Stub {
                 watchExecutor = executor;
                 watching = true;
                 watchError = null;
+                startMdnsListener();
                 Log.i(TAG, "watch registered via " + signatureOf(registerMethod));
                 long deadline = System.currentTimeMillis() + 3000;
                 while (capabilityJson == null && System.currentTimeMillis() < deadline) {
@@ -489,6 +751,7 @@ public class PhmUserService extends IPhmUserService.Stub {
             } catch (Exception e) {
                 Log.w(TAG, "unregisterSoftApCallback failed: " + exactError(e));
             }
+            stopMdnsListener();
             watching = false;
             watchProxy = null;
             if (watchExecutor != null) watchExecutor.shutdown();
@@ -522,6 +785,7 @@ public class PhmUserService extends IPhmUserService.Stub {
         JSONObject out = baseResult("ok");
         try {
             out.put("callbackLive", watching && firstCallbackDelivered);
+            out.put("mdns", mdnsSnapshotJson());
             // AP on/off source of truth independent of callback delivery:
             // isWifiApEnabled is not in the public stub (javap-verified against
             // android-37), so it is invoked reflectively on the WifiManager.
@@ -584,6 +848,19 @@ public class PhmUserService extends IPhmUserService.Stub {
     @Override
     public String enrich(String ip) {
         String hostname = "";
+        String source = "";
+        // Precedence: fresh mDNS map hit first, then reverse DNS.
+        String mdnsHit = freshMdnsHostname(ip);
+        if (mdnsHit != null && !mdnsHit.isEmpty()) {
+            JSONObject mdnsOut = baseResult("ok");
+            try {
+                mdnsOut.put("ip", ip);
+                mdnsOut.put("hostname", mdnsHit);
+                mdnsOut.put("source", "mdns");
+            } catch (JSONException ignored) {
+            }
+            return mdnsOut.toString();
+        }
         try {
             java.util.concurrent.ExecutorService ex = Executors.newSingleThreadExecutor();
             try {
@@ -605,10 +882,12 @@ public class PhmUserService extends IPhmUserService.Stub {
         } catch (Exception ignored) {
             hostname = "";
         }
+        source = hostname.isEmpty() ? "" : "reverse_dns";
         JSONObject out = baseResult("ok");
         try {
             out.put("ip", ip);
             out.put("hostname", hostname);
+            out.put("source", source);
         } catch (JSONException ignored) {
         }
         return out.toString();
