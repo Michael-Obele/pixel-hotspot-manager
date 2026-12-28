@@ -6,6 +6,7 @@
 	import {
 		Phm,
 		PhmValidated,
+		syncWatchConfig,
 		type PhmCapabilities,
 		type PhmClient,
 		type PhmHotspotState
@@ -196,6 +197,7 @@
 		(async () => {
 			settings = await getSettings();
 			try {
+				await syncWatchConfig();
 				await Phm.setWatchEnabled({ enabled: true });
 			} catch (e) {
 				console.warn('setWatchEnabled failed', e);
@@ -245,6 +247,30 @@
 				focusable="false"
 			>
 				<path d={ICON_PATHS.info} />
+			</svg>
+		</IconButton>
+		<IconButton aria-label="Open History" onclick={() => goto('/history')}>
+			<svg
+				width="24"
+				height="24"
+				viewBox="0 0 24 24"
+				fill="currentColor"
+				aria-hidden="true"
+				focusable="false"
+			>
+				<path d={ICON_PATHS.history} />
+			</svg>
+		</IconButton>
+		<IconButton aria-label="Open Settings" onclick={() => goto('/settings')}>
+			<svg
+				width="24"
+				height="24"
+				viewBox="0 0 24 24"
+				fill="currentColor"
+				aria-hidden="true"
+				focusable="false"
+			>
+				<path d={ICON_PATHS.settings} />
 			</svg>
 		</IconButton>
 		<IconButton aria-label="Refresh devices" onclick={() => refreshAll(true)}>

@@ -92,7 +92,7 @@
 		<p>
 			Clients become visible through a one-time Shizuku grant: the app asks Android's shell
 			level for the hotspot's client list, which normal apps cannot read. Nothing leaves the
-			phone.
+			phone. Notifications for joins are optional and live in Settings.
 		</p>
 		<p>
 			Blocking a device from the detail screen drops it and bars rejoining until you unblock

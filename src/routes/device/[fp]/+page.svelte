@@ -4,7 +4,7 @@
 	import { page } from '$app/state';
 	import * as v from 'valibot';
 	import { Button, Dialog, IconButton, List, ListItem, Snackbar, TextField } from 'material/svelte';
-	import { Phm, PhmValidated, type PhmClient } from '#lib/phm.js';
+	import { Phm, PhmValidated, syncWatchConfig, type PhmClient } from '#lib/phm.js';
 	import {
 		db,
 		getSettings,
@@ -127,11 +127,13 @@
 		if (!nameResult.success) return;
 		await renameDevice(fp, nameResult.output);
 		draftDirty = false;
+		await syncWatchConfig();
 		showSnack('Name saved');
 	}
 
 	async function markKnownNow(): Promise<void> {
 		await markKnown(fp);
+		await syncWatchConfig();
 		showSnack('Marked known');
 	}
 

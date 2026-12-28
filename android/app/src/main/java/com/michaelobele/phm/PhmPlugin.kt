@@ -1,5 +1,9 @@
 package com.michaelobele.phm
 
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
@@ -19,6 +23,9 @@ import com.getcapacitor.PluginMethod
 import com.getcapacitor.annotation.CapacitorPlugin
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import org.json.JSONObject
 import rikka.shizuku.Shizuku
@@ -39,6 +46,7 @@ class PhmPlugin : Plugin() {
 
     companion object {
         private const val TAG = "PhmPlugin"
+        private const val ALERT_CHANNEL_ID = "phm-alerts"
         // Anchored: whole-input validation only (block/unblock argument checks).
         private val MAC_REGEX = Regex("^([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}$")
 
@@ -73,6 +81,34 @@ class PhmPlugin : Plugin() {
             resetBindState()
         }
     }
+
+    // ---- watch config pushed from TS (setWatchConfig) ----
+
+    @Volatile
+    private var watchEnabledCached = false
+
+    @Volatile
+    private var fgsRunning = false
+
+    @Volatile
+    private var watchIntervalSeconds = 5
+
+    @Volatile
+    private var alertOnJoin = true
+
+    @Volatile
+    private var alertOnUnknown = true
+
+    @Volatile
+    private var watchInBackground = false
+
+    @Volatile
+    private var knownMacs: Set<String> = emptySet()
+
+    private var pollJob: Job? = null
+
+    // Fingerprints present at the previous poll cycle (plugin-memory only).
+    private val alertTracker = mutableSetOf<String>()
 
     private fun exactError(e: Throwable): String {
         val cause = if (e is java.lang.reflect.InvocationTargetException) e.targetException ?: e else e
@@ -732,6 +768,153 @@ class PhmPlugin : Plugin() {
     @PluginMethod
     fun unblockClient(call: PluginCall) = blockUnblock(call, false)
 
+    /**
+     * Wake-relevant watch settings pushed from TS (called after every settings
+     * write and at watch start). Absent fields keep their cached values.
+     */
+    @PluginMethod
+    fun setWatchConfig(call: PluginCall) {
+        call.getInt("intervalSeconds")?.let { watchIntervalSeconds = it.coerceIn(3, 30) }
+        call.getBoolean("alertOnJoin")?.let { alertOnJoin = it }
+        call.getBoolean("alertOnUnknown")?.let { alertOnUnknown = it }
+        call.getBoolean("watchInBackground")?.let { watchInBackground = it }
+        call.getArray("knownMacs")?.let { arr ->
+            val set = mutableSetOf<String>()
+            for (i in 0 until arr.length()) {
+                val v = arr.optString(i, "")
+                if (v.isNotEmpty()) set.add(v.lowercase())
+            }
+            knownMacs = set
+        }
+        if (!watchInBackground && fgsRunning) stopFgs()
+        if (watchEnabledCached) {
+            // Apply the (possibly new) interval promptly.
+            startPollLoop()
+            if (watchInBackground && !fgsRunning) startFgs()
+        }
+        call.resolve(
+            JSObject().put("ok", true)
+                .put("intervalSeconds", watchIntervalSeconds)
+                .put("alertOnJoin", alertOnJoin)
+                .put("alertOnUnknown", alertOnUnknown)
+                .put("watchInBackground", watchInBackground)
+                .put("knownCount", knownMacs.size)
+        )
+    }
+
+    private fun startFgs() {
+        try {
+            val intent = Intent(context, PhmWatchService::class.java)
+            context.startForegroundService(intent)
+            fgsRunning = true
+            Log.i(TAG, "PhmWatchService start requested")
+        } catch (e: Exception) {
+            Log.w(TAG, "startFgs refused: ${exactError(e)}")
+        }
+    }
+
+    private fun stopFgs() {
+        try {
+            context.stopService(Intent(context, PhmWatchService::class.java))
+        } catch (e: Exception) {
+            Log.w(TAG, "stopFgs failed: ${exactError(e)}")
+        }
+        fgsRunning = false
+        PhmWatchService.liveClientCount = -1
+    }
+
+    private fun startPollLoop() {
+        pollJob?.cancel()
+        pollJob = CoroutineScope(Dispatchers.IO).launch {
+            while (isActive) {
+                try {
+                    val (_, service) = awaitService(3000)
+                    if (service != null) {
+                        val clients = runCycle(service)
+                        evaluateAlerts(clients)
+                        PhmWatchService.liveClientCount = clients.length()
+                        if (fgsRunning) {
+                            runCatching {
+                                context.startService(Intent(context, PhmWatchService::class.java))
+                            }
+                        }
+                    }
+                } catch (e: Exception) {
+                    Log.w(TAG, "watch poll cycle failed: ${exactError(e)}")
+                }
+                delay(watchIntervalSeconds * 1000L)
+            }
+        }
+    }
+
+    private fun stopPollLoop() {
+        pollJob?.cancel()
+        pollJob = null
+    }
+
+    /**
+     * Alert rules live in the plugin so background cycles notify without the
+     * WebView. Dedupe rule: TS never posts join notifications itself; the
+     * plugin posts exactly one per newly-seen fingerprint per tracker cycle.
+     * Unknown (not in pushed knownMacs) uses the unknown rule when enabled,
+     * otherwise falls back to the join rule.
+     */
+    private fun evaluateAlerts(clients: JSArray) {
+        val current = mutableListOf<Triple<String, String, String?>>()
+        for (i in 0 until clients.length()) {
+            val o = clients.optJSONObject(i) ?: continue
+            val fp = o.optString("fingerprint", "")
+            if (fp.isEmpty()) continue
+            val mac = o.optString("mac", fp)
+            val ip = if (o.isNull("ip")) null else o.optString("ip", "").ifEmpty { null }
+            current.add(Triple(fp, mac, ip))
+        }
+        val fresh = mutableListOf<Triple<String, String, String?>>()
+        synchronized(alertTracker) {
+            for (entry in current) {
+                if (!alertTracker.contains(entry.first)) fresh.add(entry)
+            }
+            alertTracker.clear()
+            for (entry in current) alertTracker.add(entry.first)
+        }
+        for ((fp, mac, ip) in fresh) {
+            val unknown = !knownMacs.contains(fp.lowercase())
+            val shortMac = mac.lowercase()
+            val body = if (ip != null) "$shortMac · $ip" else shortMac
+            when {
+                unknown && alertOnUnknown ->
+                    postAlert(fp, "Unknown device joined", body)
+                alertOnJoin ->
+                    postAlert(fp, "Device joined hotspot", body)
+            }
+        }
+    }
+
+    private fun postAlert(fingerprint: String, title: String, body: String) {
+        try {
+            val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            nm.createNotificationChannel(
+                NotificationChannel(ALERT_CHANNEL_ID, "Hotspot alerts", NotificationManager.IMPORTANCE_DEFAULT)
+            )
+            val openApp = PendingIntent.getActivity(
+                context, 0,
+                Intent(context, MainActivity::class.java),
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+            )
+            val notification: Notification = Notification.Builder(context, ALERT_CHANNEL_ID)
+                .setContentTitle(title)
+                .setContentText(body)
+                .setSmallIcon(R.mipmap.ic_launcher)
+                .setAutoCancel(true)
+                .setContentIntent(openApp)
+                .build()
+            nm.notify(fingerprint.hashCode(), notification)
+            Log.i(TAG, "alert posted ($title): $body")
+        } catch (e: Exception) {
+            Log.w(TAG, "postAlert failed: ${exactError(e)}")
+        }
+    }
+
     @PluginMethod
     fun setWatchEnabled(call: PluginCall) {
         val enabled = call.getBoolean("enabled")
@@ -745,6 +928,11 @@ class PhmPlugin : Plugin() {
         CoroutineScope(Dispatchers.IO).launch {
             val (outcome, service) = awaitService()
             if (service == null) {
+                if (!enabled) {
+                    watchEnabledCached = false
+                    stopPollLoop()
+                    stopFgs()
+                }
                 call.resolve(
                     JSObject().put("enabled", false).put("callbackLive", false)
                         .put("result", outcome ?: "refused").put("degradedReason", outcome ?: JSONObject.NULL)
@@ -763,9 +951,20 @@ class PhmPlugin : Plugin() {
                         for (k in cap.keys()) capJs.put(k, cap.get(k))
                         out.put("capability", capJs)
                     }
-                    if (result == "refused") out.put("error", parsed.optString("error", ""))
+                    if (result == "refused") {
+                        out.put("error", parsed.optString("error", ""))
+                        watchEnabledCached = false
+                    } else {
+                        watchEnabledCached = true
+                        synchronized(alertTracker) { alertTracker.clear() }
+                        if (watchInBackground) startFgs()
+                        startPollLoop()
+                    }
                     call.resolve(out)
                 } else {
+                    watchEnabledCached = false
+                    stopPollLoop()
+                    stopFgs()
                     val parsed = JSONObject(service.stopWatch())
                     call.resolve(
                         JSObject().put("enabled", false).put("callbackLive", false)

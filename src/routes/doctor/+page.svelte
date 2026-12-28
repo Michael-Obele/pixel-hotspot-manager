@@ -2,7 +2,7 @@
 	import { onMount } from 'svelte';
 	import { goto } from '$app/navigation';
 	import { Button, Card, Dialog, IconButton, List, ListItem, Snackbar } from 'material/svelte';
-	import { Phm, PhmValidated, type PhmCapabilities, type PhmHotspotState } from '#lib/phm.js';
+	import { Phm, PhmValidated, syncWatchConfig, type PhmCapabilities, type PhmHotspotState } from '#lib/phm.js';
 	import { clearHistory, getSettings, updateSettings, type SettingsRecord } from '#lib/stores.js';
 	import { applyTheme } from '#lib/theme.js';
 	import { ICON_PATHS } from '#lib/icons.js';
@@ -99,10 +99,12 @@
 	async function setTheme(mode: SettingsRecord['themeMode']): Promise<void> {
 		settings = await updateSettings({ themeMode: mode });
 		applyTheme(settings.themeMode, settings.seedColor);
+		await syncWatchConfig();
 	}
 
 	async function setIntervalSeconds(seconds: number): Promise<void> {
 		settings = await updateSettings({ probeIntervalSeconds: seconds });
+		await syncWatchConfig();
 	}
 
 	async function confirmClearHistory(): Promise<void> {

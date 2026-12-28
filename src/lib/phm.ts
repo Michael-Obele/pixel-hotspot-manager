@@ -1,5 +1,6 @@
 import { registerPlugin, type PluginListenerHandle } from '@capacitor/core';
 import * as v from 'valibot';
+import { getSettings, listDevices } from './stores.js';
 
 /**
  * Product bridge (M2a). Discovery/block run in the Shizuku user service;
@@ -111,6 +112,20 @@ export interface PhmPlugin {
 	blockClient(options: { mac: string }): Promise<PhmBlockResult>;
 	unblockClient(options: { mac: string }): Promise<PhmBlockResult>;
 	setWatchEnabled(options: { enabled: boolean }): Promise<PhmWatchResult>;
+	setWatchConfig(options: {
+		intervalSeconds: number;
+		alertOnJoin: boolean;
+		alertOnUnknown: boolean;
+		watchInBackground: boolean;
+		knownMacs: string[];
+	}): Promise<{
+		ok: boolean;
+		intervalSeconds: number;
+		alertOnJoin: boolean;
+		alertOnUnknown: boolean;
+		watchInBackground: boolean;
+		knownCount: number;
+	}>;
 	openHotspotSettings(): Promise<{ ok: boolean; intent?: string; error?: string }>;
 	getPermissionStatus(): Promise<PhmPermissionStatus>;
 	addListener(
@@ -253,6 +268,26 @@ export function parseProbeResult(raw: unknown): PhmProbeResult {
 		};
 	}
 	return result.output;
+}
+
+/**
+ * Pushes the wake-relevant settings subset (interval, alert flags,
+ * background-watch flag, known-MAC list) to the plugin. Call after every
+ * settings write and when watch starts. Never throws.
+ */
+export async function syncWatchConfig(): Promise<void> {
+	try {
+		const [settings, devices] = await Promise.all([getSettings(), listDevices()]);
+		await Phm.setWatchConfig({
+			intervalSeconds: settings.probeIntervalSeconds,
+			alertOnJoin: settings.alertOnJoin,
+			alertOnUnknown: settings.alertOnUnknown,
+			watchInBackground: settings.watchInBackground,
+			knownMacs: devices.filter((d) => d.known).map((d) => d.fingerprint)
+		});
+	} catch (e) {
+		console.warn('syncWatchConfig failed', e);
+	}
 }
 
 /** Validated wrappers — the surface screens should call. */
