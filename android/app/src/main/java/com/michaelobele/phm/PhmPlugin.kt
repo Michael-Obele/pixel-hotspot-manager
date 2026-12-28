@@ -245,14 +245,37 @@ class PhmPlugin : Plugin() {
             .put("lastSeenAt", iso(st.lastSeenMs))
             .put("confirmed", st.confirmed)
 
-    private fun parseArpOutput(output: String): LinkedHashMap<String, String> {
-        val byMac = linkedMapOf<String, String>()
+    private data class ArpRow(val ip: String, val mac: String, val iface: String)
+
+    private fun parseArpOutput(output: String): List<ArpRow> {
+        val rows = mutableListOf<ArpRow>()
         for (line in output.lineSequence().drop(1)) {
             val t = line.trim().split(Regex("\\s+"))
             if (t.size < 6) continue
             val mac = t[3].lowercase()
             if (mac == "00:00:00:00:00:00" || t[2] == "0x0") continue
-            byMac[mac] = t[0]
+            rows.add(ArpRow(ip = t[0], mac = mac, iface = t[5]))
+        }
+        return rows
+    }
+
+    /**
+     * ARP rows may contribute a client only inside the derived own SoftAP /24
+     * and, when a SoftAP interface name is known from derivation, on that
+     * interface. This keeps the upstream wlan0 gateway (different subnet and
+     * interface) out of the client list. Callback clients are unaffected.
+     */
+    private fun filterArpRows(rows: List<ArpRow>): Map<String, String> {
+        val (ownIp, ownSource) = deriveOwnApAddress()
+        if (ownIp == null) return emptyMap()
+        val prefix = ownIp.substringBeforeLast(".") + "."
+        val softApIface = ownSource.removePrefix("linkProperties:")
+            .takeIf { ownSource.startsWith("linkProperties:") }
+        val byMac = linkedMapOf<String, String>()
+        for (row in rows) {
+            if (!row.ip.startsWith(prefix)) continue
+            if (softApIface != null && row.iface != softApIface) continue
+            byMac[row.mac] = row.ip
         }
         return byMac
     }
@@ -294,8 +317,9 @@ class PhmPlugin : Plugin() {
             val snapClients = snapshot.optJSONArray("clients") ?: JSArrayRawEmpty
             val arpByMac: Map<String, String> = try {
                 val arpJson = JSONObject(service.arpCat())
-                if (arpJson.optString("result") == "ok") parseArpOutput(arpJson.optString("output", ""))
-                else emptyMap()
+                if (arpJson.optString("result") == "ok") {
+                    filterArpRows(parseArpOutput(arpJson.optString("output", "")))
+                } else emptyMap()
             } catch (e: Exception) {
                 Log.w(TAG, "arpCat in cycle failed: ${exactError(e)}")
                 emptyMap()
@@ -402,6 +426,7 @@ class PhmPlugin : Plugin() {
             var ssid: String? = null
             var band: String? = null
             var frequencyMhz: Int? = null
+            var frequencySource = "none"
             if (granted) {
                 val (outcome, service) = awaitService(3000)
                 if (service != null) {
@@ -420,6 +445,7 @@ class PhmPlugin : Plugin() {
                             if (s.isNotEmpty()) ssid = s
                             band = info.optString("band", "").ifEmpty { null }
                             frequencyMhz = info.opt("frequencyMhz") as? Int
+                            frequencySource = info.optString("frequencySource", "none").ifEmpty { "none" }
                             hotspotState = if (ssid != null || callbackLive) "on" else "unknown"
                             blockWritable = true
                         } else if (callbackLive) {
@@ -451,6 +477,7 @@ class PhmPlugin : Plugin() {
                 .put("hotspotSsid", ssid ?: JSONObject.NULL)
                 .put("hotspotBand", band ?: JSONObject.NULL)
                 .put("hotspotFrequencyMhz", frequencyMhz ?: JSONObject.NULL)
+                .put("frequencySource", frequencySource)
                 .put("maxClients", maxClients ?: JSONObject.NULL)
                 .put("subnet", subnet ?: JSONObject.NULL)
                 .put("ownApAddress", ownIp ?: JSONObject.NULL)
@@ -468,6 +495,7 @@ class PhmPlugin : Plugin() {
             var ssid: String? = null
             var band: String? = null
             var frequencyMhz: Int? = null
+            var frequencySource = "none"
             var clientCount = 0
             val (outcome, service) = awaitService(3000)
             if (service != null) {
@@ -476,6 +504,7 @@ class PhmPlugin : Plugin() {
                 ssid = info?.optString("ssid", "")?.ifEmpty { null }
                 band = info?.optString("band", "")?.ifEmpty { null }
                 frequencyMhz = info?.opt("frequencyMhz") as? Int
+                frequencySource = info?.optString("frequencySource", "none")?.ifEmpty { "none" } ?: "none"
                 clientCount = count
             } else {
                 degradedReason = outcome
@@ -494,6 +523,7 @@ class PhmPlugin : Plugin() {
                 .put("ssid", ssid ?: JSONObject.NULL)
                 .put("band", band ?: JSONObject.NULL)
                 .put("frequencyMhz", frequencyMhz ?: JSONObject.NULL)
+                .put("frequencySource", frequencySource)
                 .put("clientCount", clientCount)
                 .put("degradedReason", degradedReason ?: JSONObject.NULL)
             call.resolve(out)

@@ -13,6 +13,8 @@ import { registerPlugin, type PluginListenerHandle } from '@capacitor/core';
 
 export type HotspotStateKind = 'on' | 'off' | 'unknown';
 
+export type FrequencySource = 'callbackSoftApInfo' | 'configChannels' | 'none';
+
 export interface PhmCapabilities {
 	androidVersion: string;
 	sdkInt: number;
@@ -27,6 +29,7 @@ export interface PhmCapabilities {
 	hotspotSsid: string | null;
 	hotspotBand: string | null;
 	hotspotFrequencyMhz: number | null;
+	frequencySource: FrequencySource;
 	maxClients: number | null;
 	subnet: string | null;
 	ownApAddress: string | null;
@@ -38,6 +41,7 @@ export interface PhmHotspotState {
 	ssid: string | null;
 	band: string | null;
 	frequencyMhz: number | null;
+	frequencySource: FrequencySource;
 	clientCount: number;
 	degradedReason: string | null;
 }

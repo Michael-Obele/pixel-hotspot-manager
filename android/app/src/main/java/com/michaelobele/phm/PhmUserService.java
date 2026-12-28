@@ -296,10 +296,16 @@ public class PhmUserService extends IPhmUserService.Stub {
                 // they measured wrong against the live 5805 MHz AP.)
                 try {
                     Method sizeM = channels.getClass().getMethod("size");
-                    Method keyAtM = channels.getClass().getMethod("keyAt", int.class);
+                    Method valueAtM = channels.getClass().getMethod("valueAt", int.class);
                     int size = (Integer) sizeM.invoke(channels);
+                    // getChannels maps band -> channel; value 0 means auto. Only
+                    // positive channel values may derive a frequency — all-zero
+                    // (auto) stays unknown instead of guessing from the band key.
                     int primary = Integer.MAX_VALUE;
-                    for (int i = 0; i < size; i++) primary = Math.min(primary, (Integer) keyAtM.invoke(channels, i));
+                    for (int i = 0; i < size; i++) {
+                        int channel = (Integer) valueAtM.invoke(channels, i);
+                        if (channel > 0) primary = Math.min(primary, channel);
+                    }
                     if (primary != Integer.MAX_VALUE) {
                         if (primary == 14) freqFromChannels = 2484;
                         else if (primary >= 1 && primary <= 13) freqFromChannels = 2407 + primary * 5;
@@ -316,6 +322,10 @@ public class PhmUserService extends IPhmUserService.Stub {
                 info.put("frequencyMhz", freq);
                 info.put("frequencySource", latestFrequencyMhz > 0 ? "callbackSoftApInfo" : "configChannels");
                 info.put("band", freq >= 5925 ? "6 GHz" : freq >= 4900 ? "5 GHz" : "2.4 GHz");
+            } else {
+                // Honest unknown: no live frequency and config channels are auto
+                // (all zero) or absent — report no band/frequency guess at all.
+                info.put("frequencySource", "none");
             }
             Object hidden = invokeNoArg(read.config, "isHiddenSsid");
             if (hidden != null) info.put("hiddenSsid", hidden.toString());
