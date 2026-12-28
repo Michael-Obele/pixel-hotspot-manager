@@ -321,61 +321,119 @@ public class SpikeUserService extends ISpikeUserService.Stub {
         }
     }
 
+    // Stub/interface class names in resolution order. The com.android.internal
+    // name does not exist on this build (measured ClassNotFoundException);
+    // android.net.wifi is the candidate that must be verified on device.
+    private static final String[] IWIFI_STUB_NAMES = {
+            "android.net.wifi.IWifiManager$Stub",
+            "com.android.internal.net.wifi.IWifiManager$Stub"
+    };
+    private static final String[] IWIFI_IFACE_NAMES = {
+            "android.net.wifi.IWifiManager",
+            "com.android.internal.net.wifi.IWifiManager"
+    };
+
+    private static volatile String resolvedIWifiManagerStubClass;
+
+    private static Class<?> resolveIWifiManagerStub() throws Exception {
+        Exception lastError = null;
+        for (String name : IWIFI_STUB_NAMES) {
+            try {
+                Class<?> stub = Class.forName(name);
+                resolvedIWifiManagerStubClass = name;
+                return stub;
+            } catch (Exception e) {
+                lastError = e;
+                Log.w(TAG, "IWifiManager stub not found: " + name + " (" + exactError(e) + ")");
+            }
+        }
+        throw new IllegalStateException("no IWifiManager$Stub class resolved; tried "
+                + String.join(", ", IWIFI_STUB_NAMES) + "; last error: "
+                + exactError(lastError != null ? lastError : new IllegalStateException("unknown")));
+    }
+
+    private static Class<?> resolveIWifiManagerInterface() throws Exception {
+        Exception lastError = null;
+        for (String name : IWIFI_IFACE_NAMES) {
+            try {
+                return Class.forName(name);
+            } catch (Exception e) {
+                lastError = e;
+            }
+        }
+        throw new IllegalStateException("no IWifiManager interface class resolved; tried "
+                + String.join(", ", IWIFI_IFACE_NAMES) + "; last error: "
+                + exactError(lastError != null ? lastError : new IllegalStateException("unknown")));
+    }
+
+    private static List<Method> dedupMethods(Method[] a, Method[] b) {
+        java.util.LinkedHashMap<String, Method> bySignature = new java.util.LinkedHashMap<>();
+        for (Method m : a) bySignature.putIfAbsent(signatureKey(m), m);
+        for (Method m : b) bySignature.putIfAbsent(signatureKey(m), m);
+        return new ArrayList<>(bySignature.values());
+    }
+
+    private static String signatureKey(Method m) {
+        StringBuilder sb = new StringBuilder();
+        sb.append(m.getName()).append('(');
+        for (Class<?> pt : m.getParameterTypes()) sb.append(pt.getName()).append(',');
+        sb.append(')');
+        return sb.toString();
+    }
+
     private static Object wifiManagerBinder() throws Exception {
         Class<?> sm = Class.forName("android.os.ServiceManager");
         Method getService = sm.getMethod("getService", String.class);
         IBinder binder = (IBinder) getService.invoke(null, "wifi");
         if (binder == null) throw new IllegalStateException("ServiceManager.getService(\"wifi\") returned null");
-        Class<?> stub = Class.forName("com.android.internal.net.wifi.IWifiManager$Stub");
+        Class<?> stub = resolveIWifiManagerStub();
         Method asInterface = stub.getMethod("asInterface", IBinder.class);
         return asInterface.invoke(null, binder);
     }
 
-    private static List<Method[]> enumerateWifiMethods() {
-        List<Method[]> groups = new ArrayList<>();
-        try {
-            Class<?> wm = Class.forName("android.net.wifi.WifiManager");
-            List<Method> all = new ArrayList<>();
-            Collections.addAll(all, wm.getMethods());
-            Collections.addAll(all, wm.getDeclaredMethods());
-            groups.add(all.toArray(new Method[0]));
-        } catch (Exception e) {
-            Log.w(TAG, "WifiManager enumeration failed: " + exactError(e));
-        }
-        try {
-            Class<?> iface = Class.forName("com.android.internal.net.wifi.IWifiManager");
-            List<Method> all = new ArrayList<>();
-            Collections.addAll(all, iface.getMethods());
-            Collections.addAll(all, iface.getDeclaredMethods());
-            groups.add(all.toArray(new Method[0]));
-        } catch (Exception e) {
-            Log.w(TAG, "IWifiManager enumeration failed: " + exactError(e));
-        }
-        return groups;
-    }
-
     @Override
     public String wifiMethodList() {
+        JSONArray arr = new JSONArray();
+        int wifiManagerMethodCount = 0;
+        int iWifiManagerMethodCount = 0;
+        String wifiManagerError = null;
+        String iWifiManagerError = null;
+        String binderProxyName = null;
         try {
-            JSONArray arr = new JSONArray();
-            // WifiManager (public + declared)
             Class<?> wm = Class.forName("android.net.wifi.WifiManager");
-            List<Method> wmAll = new ArrayList<>();
-            Collections.addAll(wmAll, wm.getMethods());
-            Collections.addAll(wmAll, wm.getDeclaredMethods());
+            List<Method> wmAll = dedupMethods(wm.getMethods(), wm.getDeclaredMethods());
+            wifiManagerMethodCount = wmAll.size();
             appendMethods(arr, "WifiManager", wmAll.toArray(new Method[0]));
-            // IWifiManager binder interface (resolve to prove the binder path, list its methods)
+        } catch (Exception e) {
+            wifiManagerError = exactError(e);
+            Log.w(TAG, "WifiManager enumeration failed (isolated): " + wifiManagerError);
+        }
+        try {
             Object binderProxy = wifiManagerBinder();
-            Class<?> iface = Class.forName("com.android.internal.net.wifi.IWifiManager");
-            List<Method> ifaceAll = new ArrayList<>();
-            Collections.addAll(ifaceAll, iface.getMethods());
-            Collections.addAll(ifaceAll, iface.getDeclaredMethods());
+            binderProxyName = binderProxy == null ? "null" : binderProxy.getClass().getName();
+            Class<?> iface = resolveIWifiManagerInterface();
+            List<Method> ifaceAll = dedupMethods(iface.getMethods(), iface.getDeclaredMethods());
+            iWifiManagerMethodCount = ifaceAll.size();
             appendMethods(arr, "IWifiManager", ifaceAll.toArray(new Method[0]));
+        } catch (Exception e) {
+            iWifiManagerError = exactError(e);
+            Log.w(TAG, "IWifiManager enumeration failed (isolated): " + iWifiManagerError);
+        }
+        try {
             JSONObject out = baseResult("ok");
             out.put("count", arr.length());
             out.put("methods", arr);
-            out.put("binderProxy", binderProxy == null ? "null" : binderProxy.getClass().getName());
-            Log.i(TAG, "wifiMethodList: " + arr.length() + " matching methods (nothing invoked)");
+            out.put("wifiManagerMethodCount", wifiManagerMethodCount);
+            out.put("iWifiManagerMethodCount", iWifiManagerMethodCount);
+            if (resolvedIWifiManagerStubClass != null) {
+                out.put("iWifiManagerClass", resolvedIWifiManagerStubClass);
+            }
+            if (iWifiManagerError != null) out.put("iWifiManagerError", iWifiManagerError);
+            if (wifiManagerError != null) out.put("wifiManagerError", wifiManagerError);
+            if (binderProxyName != null) out.put("binderProxy", binderProxyName);
+            Log.i(TAG, "wifiMethodList: " + arr.length() + " matching methods, scanned WifiManager="
+                    + wifiManagerMethodCount + " IWifiManager=" + iWifiManagerMethodCount
+                    + " (nothing invoked)");
             return out.toString();
         } catch (Exception e) {
             Log.w(TAG, "wifiMethodList refused: " + exactError(e));
@@ -469,9 +527,7 @@ public class SpikeUserService extends ISpikeUserService.Stub {
             List<Object[]> candidates = new ArrayList<>(); // {Method, target, where}
             try {
                 Class<?> wm = Class.forName("android.net.wifi.WifiManager");
-                List<Method> all = new ArrayList<>();
-                Collections.addAll(all, wm.getMethods());
-                Collections.addAll(all, wm.getDeclaredMethods());
+                List<Method> all = dedupMethods(wm.getMethods(), wm.getDeclaredMethods());
                 for (Method m : all) {
                     if (nameMatches(m.getName())) candidates.add(new Object[]{m, wifiManagerObj, "WifiManager"});
                 }
@@ -479,10 +535,8 @@ public class SpikeUserService extends ISpikeUserService.Stub {
                 Log.w(TAG, "WifiManager candidate enumeration failed: " + exactError(e));
             }
             try {
-                Class<?> iface = Class.forName("com.android.internal.net.wifi.IWifiManager");
-                List<Method> all = new ArrayList<>();
-                Collections.addAll(all, iface.getMethods());
-                Collections.addAll(all, iface.getDeclaredMethods());
+                Class<?> iface = resolveIWifiManagerInterface();
+                List<Method> all = dedupMethods(iface.getMethods(), iface.getDeclaredMethods());
                 for (Method m : all) {
                     if (nameMatches(m.getName())) candidates.add(new Object[]{m, wifiBinderObj, "IWifiManager"});
                 }

@@ -83,7 +83,20 @@ class SpikePlugin : Plugin() {
 
     private var shizukuService: ISpikeUserService? = null
     private var shizukuBindRequested = false
-    private val shizukuBindLatch = CountDownLatch(1)
+
+    @Volatile
+    private var shizukuBindLatch = CountDownLatch(1)
+
+    // Reset bind state (fresh latch + flag) so a later call can rebind after a
+    // failed/timed-out first bind or a disconnect, instead of awaiting a spent latch.
+    private fun resetShizukuBindState() {
+        synchronized(this) {
+            shizukuService = null
+            shizukuBindRequested = false
+            shizukuBindLatch = CountDownLatch(1)
+        }
+    }
+
     private val shizukuConnection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
             shizukuService = if (binder == null) null else ISpikeUserService.Stub.asInterface(binder)
@@ -93,7 +106,7 @@ class SpikePlugin : Plugin() {
 
         override fun onServiceDisconnected(name: ComponentName?) {
             Log.w(TAG, "Shizuku user service disconnected: $name")
-            shizukuService = null
+            resetShizukuBindState()
         }
     }
 
@@ -1186,9 +1199,11 @@ class SpikePlugin : Plugin() {
             }
             val connected = shizukuBindLatch.await(10, TimeUnit.SECONDS)
             val svc = shizukuService
-            return if (connected && svc != null) null to svc
-            else "refused: Shizuku user service bind timed out after 10s" to null
+            if (connected && svc != null) return null to svc
+            resetShizukuBindState()
+            return "refused: Shizuku user service bind timed out after 10s" to null
         } catch (e: Exception) {
+            resetShizukuBindState()
             return "refused: " + exactError(e) to null
         }
     }

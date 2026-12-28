@@ -60,6 +60,11 @@ export interface ShizukuServiceResult {
 	events?: string[];
 	methods?: ShizukuMethodInfo[];
 	count?: number;
+	wifiManagerMethodCount?: number;
+	iWifiManagerMethodCount?: number;
+	iWifiManagerClass?: string;
+	iWifiManagerError?: string;
+	wifiManagerError?: string;
 	binderProxy?: string;
 	mac?: string;
 	methodTried?: string;
