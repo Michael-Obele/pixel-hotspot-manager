@@ -142,9 +142,22 @@ export function diffSessions(
 
 // --- store API (the only surface screens use) ---
 
-export async function upsertSeenClients(
+// Serialise upserts: overlapping cycles (poll tick + event listener) chain
+// here so getAll -> put -> add sequences cannot interleave into duplicates.
+let upsertChain: Promise<void> = Promise.resolve();
+
+export function upsertSeenClients(
 	clients: SeenClient[],
 	nowIso: string = new Date().toISOString()
+): Promise<void> {
+	const run = upsertChain.then(() => upsertSeenClientsInner(clients, nowIso));
+	upsertChain = run.catch(() => {});
+	return run;
+}
+
+async function upsertSeenClientsInner(
+	clients: SeenClient[],
+	nowIso: string
 ): Promise<void> {
 	const seenFingerprints = new Set<string>();
 	const byFingerprint = new Map<string, DeviceRecord>();
@@ -169,7 +182,10 @@ export async function upsertSeenClients(
 		const device = byFingerprint.get(fp);
 		await db.sessions.add({
 			fingerprint: fp,
-			joinedAt: device?.firstSeenAt ?? nowIso,
+			// This appearance's timestamp (the merged record's lastSeenAt for the
+			// current cycle), never the device's all-time firstSeenAt: a reopened
+			// session must not overlap the closed previous one.
+			joinedAt: device?.lastSeenAt ?? nowIso,
 			leftAt: null
 		});
 		await db.events.add({

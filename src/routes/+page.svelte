@@ -17,6 +17,7 @@
 		type SettingsRecord
 	} from '#lib/stores.js';
 	import { vendorForMac } from '#lib/oui.js';
+	import { ICON_PATHS } from '#lib/icons.js';
 
 	let loading = $state(true);
 	let probing = $state(false);
@@ -115,7 +116,11 @@
 		}
 	});
 
+	let refreshInFlight = false;
+
 	async function refreshAll(fromProbeButton = false): Promise<void> {
+		if (refreshInFlight) return;
+		refreshInFlight = true;
 		if (fromProbeButton) probing = true;
 		try {
 			const [caps, state, probe] = await Promise.all([
@@ -139,10 +144,13 @@
 		} finally {
 			probing = false;
 			loading = false;
+			refreshInFlight = false;
 		}
 	}
 
 	async function refreshClients(): Promise<void> {
+		if (refreshInFlight) return;
+		refreshInFlight = true;
 		try {
 			const probe = await PhmValidated.probeNow();
 			const state = await PhmValidated.getHotspotState();
@@ -158,6 +166,8 @@
 			console.warn('poll failed', e);
 			degradedReason = 'service_unavailable';
 			currentClients = [];
+		} finally {
+			refreshInFlight = false;
 		}
 	}
 
@@ -173,6 +183,7 @@
 		let pollTimer: ReturnType<typeof setInterval> | undefined;
 		let joinedHandle: PluginListenerHandle | undefined;
 		let leftHandle: PluginListenerHandle | undefined;
+		let cancelled = false;
 
 		(async () => {
 			settings = await getSettings();
@@ -182,6 +193,7 @@
 				console.warn('setWatchEnabled failed', e);
 			}
 			await refreshAll();
+			if (cancelled) return;
 			const intervalMs = (settings?.probeIntervalSeconds ?? 5) * 1000;
 			pollTimer = setInterval(() => {
 				void refreshClients();
@@ -204,6 +216,7 @@
 			.catch((e: unknown) => console.warn('clientLeft listener failed', e));
 
 		return () => {
+			cancelled = true;
 			if (pollTimer) clearInterval(pollTimer);
 			joinedHandle?.remove();
 			leftHandle?.remove();
@@ -215,10 +228,15 @@
 	<header>
 		<h1>Pixel Hotspot Manager</h1>
 		<IconButton aria-label="Refresh devices" onclick={() => refreshAll(true)}>
-			<svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">
-				<path
-					d="M17.65 6.35A8 8 0 1 0 19.73 14h-2.08a6 6 0 1 1-1.41-6.24L13 11h7V4z"
-				/>
+			<svg
+				width="24"
+				height="24"
+				viewBox="0 0 24 24"
+				fill="currentColor"
+				aria-hidden="true"
+				focusable="false"
+			>
+				<path d={ICON_PATHS.refresh} />
 			</svg>
 		</IconButton>
 	</header>
