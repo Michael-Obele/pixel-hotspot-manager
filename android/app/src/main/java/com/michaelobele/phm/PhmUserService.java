@@ -322,8 +322,9 @@ public class PhmUserService extends IPhmUserService.Stub {
     }
 
     private void startMdnsListener() {
+        MulticastSocket socket = null;
         try {
-            MulticastSocket socket = new MulticastSocket(null);
+            socket = new MulticastSocket(null);
             socket.setReuseAddress(true);
             socket.bind(new InetSocketAddress("0.0.0.0", 5353));
             NetworkInterface iface = resolveSoftApInterface();
@@ -350,7 +351,8 @@ public class PhmUserService extends IPhmUserService.Stub {
             }
             mdnsSocket = socket;
             mdnsState = "listening";
-            Thread thread = new Thread(() -> mdnsLoop(socket), "phm-mdns");
+            final MulticastSocket boundSocket = socket;
+            Thread thread = new Thread(() -> mdnsLoop(boundSocket), "phm-mdns");
             thread.setDaemon(true);
             mdnsThread = thread;
             thread.start();
@@ -359,7 +361,10 @@ public class PhmUserService extends IPhmUserService.Stub {
             mdnsState = "unavailable:" + exactError(e);
             Log.w(TAG, "mDNS listener unavailable: " + exactError(e));
             try {
-                if (mdnsSocket != null) mdnsSocket.close();
+                // Close the LOCAL instance: if joinGroup threw after bind, the
+                // field was never assigned and the bound socket would leak.
+                if (socket != null) socket.close();
+                if (mdnsSocket != null && mdnsSocket != socket) mdnsSocket.close();
             } catch (Exception ignored) {
             }
             mdnsSocket = null;
@@ -419,26 +424,45 @@ public class PhmUserService extends IPhmUserService.Stub {
         int pos = off;
         int next = -1;
         int jumps = 0;
+        boolean malformed = false;
+        boolean terminated = false;
         while (pos < end) {
             int len = data[pos] & 0xff;
             if (len == 0) {
+                terminated = true;
                 if (next < 0) next = pos + 1;
                 break;
             }
             if ((len & 0xc0) == 0xc0) {
-                if (pos + 1 >= end) break;
+                if (pos + 1 >= end) {
+                    malformed = true;
+                    break;
+                }
                 int target = ((len & 0x3f) << 8) | (data[pos + 1] & 0xff);
                 if (next < 0) next = pos + 2;
-                if (++jumps > 128 || target >= end) break;
+                if (++jumps > 128 || target >= end) {
+                    malformed = true;
+                    break;
+                }
                 pos = target;
                 continue;
             }
-            if (len > 63 || pos + 1 + len > end) break;
+            if (len > 63 || pos + 1 + len > end) {
+                malformed = true;
+                break;
+            }
             for (int i = 0; i < len; i++) {
                 sb.append((char) (data[pos + 1 + i] & 0xff));
             }
             sb.append('.');
             pos += 1 + len;
+        }
+        // Any malformed break (oversized label, bad/truncated pointer, jump
+        // cap, or running off the end without a terminator) invalidates the
+        // whole name: return the empty marker so callers skip this record
+        // entirely instead of storing a truncated hostname.
+        if (malformed || !terminated) {
+            return new String[]{"", String.valueOf(next < 0 ? pos : next)};
         }
         String name = sb.toString();
         if (name.endsWith(".")) name = name.substring(0, name.length() - 1);
@@ -479,6 +503,7 @@ public class PhmUserService extends IPhmUserService.Stub {
         int pos = offset + 12;
         for (int i = 0; i < qd; i++) {
             String[] name = readDnsName(data, pos, end);
+            if (name[0].isEmpty()) return;
             pos = Integer.parseInt(name[1]);
             if (pos + 4 > end) return;
             pos += 4;
@@ -486,6 +511,7 @@ public class PhmUserService extends IPhmUserService.Stub {
         int records = an + ns + ar;
         for (int i = 0; i < records; i++) {
             String[] owner = readDnsName(data, pos, end);
+            if (owner[0].isEmpty()) return;
             pos = Integer.parseInt(owner[1]);
             if (pos + 10 > end) return;
             int type = u16(data, pos);
@@ -720,6 +746,9 @@ public class PhmUserService extends IPhmUserService.Stub {
     public String stopWatch() {
         synchronized (watchLock) {
             if (!watching) {
+                // Unconditional: an orphaned listener (e.g. from a failed start)
+                // must not survive until process death.
+                stopMdnsListener();
                 JSONObject out = baseResult("not_watching");
                 try {
                     out.put("callbackLive", false);
