@@ -14,8 +14,10 @@ runs on the phone. There is no server, no account and no analytics.
 
 ## Requirements
 
-- An Android phone with its own hotspot. Android 11 or newer is required. The app was
-  developed and tested on a Pixel 10 XL running Android 17.
+- An Android phone with its own hotspot. Android 8.0 or newer to install (minimum SDK 26).
+  Hotspot client listing and blocking need Android 11 or newer (the SoftAP callback API
+  level) and degrade honestly below that. The app was developed and tested on a Pixel 10 XL
+  running Android 17.
 - The Shizuku app, running, with a one-time permission grant to PHM. Shizuku lets the
   app's small service read hotspot client lists at shell level, which normal apps
   cannot do on modern Android.
