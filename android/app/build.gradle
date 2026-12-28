@@ -13,6 +13,23 @@ if (versionParts[0] < 0 || versionParts[1] > 99 || versionParts[2] > 99) {
 }
 def pkgVersionCode = versionParts[0] * 10000 + versionParts[1] * 100 + versionParts[2]
 
+// Release signing from the environment (CI secrets / local env file).
+// All four variables set -> real signing config; none set -> debug fallback
+// (local personal builds); a partial set is a hard configuration failure.
+def phmSigningEnv = [
+    PHM_KEYSTORE_PATH      : System.getenv('PHM_KEYSTORE_PATH'),
+    PHM_KEY_ALIAS          : System.getenv('PHM_KEY_ALIAS'),
+    PHM_KEY_STORE_PASSWORD : System.getenv('PHM_KEY_STORE_PASSWORD'),
+    PHM_KEY_PASSWORD       : System.getenv('PHM_KEY_PASSWORD')
+]
+def phmMissingEnv = phmSigningEnv.findAll { k, v -> !v }.keySet()
+if (!phmMissingEnv.isEmpty() && phmMissingEnv.size() < phmSigningEnv.size()) {
+    throw new GradleException(
+        "Partial PHM release-signing environment: missing ${phmMissingEnv.join(', ')}. " +
+        "Set all four PHM_KEYSTORE_PATH, PHM_KEY_ALIAS, PHM_KEY_STORE_PASSWORD, PHM_KEY_PASSWORD, or none.")
+}
+def phmSigningConfigured = phmMissingEnv.isEmpty()
+
 def androidxAppCompatVersion = rootProject.ext.androidxAppCompatVersion
 def androidxCoordinatorLayoutVersion = rootProject.ext.androidxCoordinatorLayoutVersion
 def coreSplashScreenVersion = rootProject.ext.coreSplashScreenVersion
@@ -38,14 +55,25 @@ android {
             ignoreAssetsPattern = '!.svn:!.git:!.ds_store:!*.scc:.*:!CVS:!thumbs.db:!picasa.ini:!*~'
         }
     }
+    signingConfigs {
+        release {
+            if (phmSigningConfigured) {
+                storeFile file(phmSigningEnv.PHM_KEYSTORE_PATH)
+                storePassword phmSigningEnv.PHM_KEY_STORE_PASSWORD
+                keyAlias phmSigningEnv.PHM_KEY_ALIAS
+                keyPassword phmSigningEnv.PHM_KEY_PASSWORD
+            }
+        }
+    }
     buildTypes {
         release {
-            // Personal sideload build: signed with the debug key (documented in
-            // the repo README; a proper upload key can replace it later, and
-            // changing signing identity breaks updates). No minification or
-            // shrinking: the reflection-heavy Shizuku/AIDL surface must not be
-            // obfuscated without device-verified keep rules.
-            signingConfig signingConfigs.debug
+            // Personal sideload build. Signing: PHM_* env vars when all four
+            // are set (CI release pipeline, see docs/release-signing.md),
+            // otherwise the debug key for local builds. Changing signing
+            // identity breaks updates over an existing install. No
+            // minification or shrinking: the reflection-heavy Shizuku/AIDL
+            // surface must not be obfuscated without device-verified keep rules.
+            signingConfig phmSigningConfigured ? signingConfigs.release : signingConfigs.debug
             minifyEnabled false
             shrinkResources false
         }
