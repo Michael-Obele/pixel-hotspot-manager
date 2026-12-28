@@ -12,10 +12,10 @@ android {
     buildFeatures {
         aidl = true
     }
-    namespace = "com.michaelobele.kurubo"
+    namespace = "com.michaelobele.phm"
     compileSdk = rootProject.ext.compileSdkVersion
     defaultConfig {
-        applicationId "com.michaelobele.kurubo"
+        applicationId "com.michaelobele.phm"
         minSdkVersion rootProject.ext.minSdkVersion
         versionCode 1
         versionName "1.0"

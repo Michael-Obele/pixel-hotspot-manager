@@ -1,4 +1,4 @@
-package com.michaelobele.kurubo;
+package com.michaelobele.phm;
 
 import android.content.Context;
 import android.os.IBinder;
@@ -644,7 +644,7 @@ public class SpikeUserService extends ISpikeUserService.Stub {
     }
 
     private static String getContextPackageName() {
-        return "com.michaelobele.kurubo";
+        return "com.michaelobele.phm";
     }
 
     private static Object[] buildSetConfigArgs(Method m, Object config, String pkg) {

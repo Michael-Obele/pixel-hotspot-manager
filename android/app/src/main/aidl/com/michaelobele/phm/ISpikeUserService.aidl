@@ -1,4 +1,4 @@
-package com.michaelobele.kurubo;
+package com.michaelobele.phm;
 
 // App-defined Shizuku user-service interface (13.1.5 pattern: the service class
 // extends this interface's Stub and is loaded by the Shizuku server in the

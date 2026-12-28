@@ -15,7 +15,7 @@ To recreate this project with the same configuration:
 
 ```sh
 # recreate this project
-bun x sv@1.12.1 create --template minimal --types ts --add sveltekit-adapter="adapter:static" --install bun kurubo
+bun x sv@1.12.1 create --template minimal --types ts --add sveltekit-adapter="adapter:static" --install bun pixel-hotspot-manager
 ```
 
 ## Adding features

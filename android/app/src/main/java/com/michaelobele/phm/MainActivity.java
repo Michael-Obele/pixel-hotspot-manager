@@ -1,4 +1,4 @@
-package com.michaelobele.kurubo;
+package com.michaelobele.phm;
 
 import android.os.Bundle;
 import androidx.activity.EdgeToEdge;

@@ -57,7 +57,7 @@
 	});
 </script>
 
-<h1>Kurubo spike harness</h1>
+<h1>Pixel Hotspot Manager spike harness</h1>
 <p>Throwaway trials S2-S6. Disconnect needs an explicit MAC and stays disabled until the native debug flag is flipped.</p>
 
 <p>

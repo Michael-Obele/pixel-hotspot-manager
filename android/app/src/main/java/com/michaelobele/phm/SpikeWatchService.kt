@@ -1,4 +1,4 @@
-package com.michaelobele.kurubo
+package com.michaelobele.phm
 
 import android.app.Notification
 import android.app.NotificationChannel
@@ -20,7 +20,7 @@ class SpikeWatchService : Service() {
         super.onCreate()
         val nm = getSystemService(NotificationManager::class.java)
         nm?.createNotificationChannel(
-            NotificationChannel(CHANNEL_ID, "Kurubo spike watch", NotificationManager.IMPORTANCE_LOW)
+            NotificationChannel(CHANNEL_ID, "Pixel Hotspot Manager spike watch", NotificationManager.IMPORTANCE_LOW)
         )
     }
 
@@ -31,7 +31,7 @@ class SpikeWatchService : Service() {
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
         val notification: Notification = Notification.Builder(this, CHANNEL_ID)
-            .setContentTitle("Kurubo spike watch")
+            .setContentTitle("Pixel Hotspot Manager spike watch")
             .setContentText("Spike harness watch running (S6)")
             .setSmallIcon(android.R.drawable.ic_dialog_info)
             .setOngoing(true)
