@@ -39,7 +39,12 @@ class PhmPlugin : Plugin() {
 
     companion object {
         private const val TAG = "PhmPlugin"
+        // Anchored: whole-input validation only (block/unblock argument checks).
         private val MAC_REGEX = Regex("^([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}$")
+
+        // Unanchored: extraction via findAll inside bracketed list strings
+        // such as "[aa:bb:cc:dd:ee:ff, 00:11:22:33:44:55]".
+        private val MAC_FIND_REGEX = Regex("([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}")
     }
 
     private var phmService: IPhmUserService? = null
@@ -224,7 +229,7 @@ class PhmPlugin : Plugin() {
             for (i in 0 until fields.length()) {
                 val field = fields.optJSONObject(i) ?: continue
                 if (!field.optString("name").lowercase().contains("block")) continue
-                for (match in MAC_REGEX.findAll(field.optString("value", ""))) {
+                for (match in MAC_FIND_REGEX.findAll(field.optString("value", ""))) {
                     found.add(match.value.lowercase())
                 }
             }
@@ -560,7 +565,7 @@ class PhmPlugin : Plugin() {
                     for (i in 0 until fields.length()) {
                         val field = fields.optJSONObject(i) ?: continue
                         if (!field.optString("name").lowercase().contains("block")) continue
-                        for (match in MAC_REGEX.findAll(field.optString("value", ""))) {
+                        for (match in MAC_FIND_REGEX.findAll(field.optString("value", ""))) {
                             found.add(match.value.lowercase())
                         }
                     }

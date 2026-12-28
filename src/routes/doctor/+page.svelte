@@ -10,7 +10,7 @@
 	let capabilities = $state<PhmCapabilities | null>(null);
 	let hotspot = $state<PhmHotspotState | null>(null);
 	let clientCount = $state(0);
-	let blockedCount = $state(0);
+	let blockedCount = $state<string | number>(0);
 	let settings = $state<SettingsRecord | null>(null);
 	let clearOpen = $state(false);
 	let snackbarOpen = $state(false);
@@ -37,9 +37,9 @@
 		clientCount = clients.clients.length;
 		try {
 			const blocked = await Phm.getBlockedMacs();
-			blockedCount = blocked.degradedReason ? 0 : blocked.macs.length;
+			blockedCount = blocked.degradedReason ? 'unknown' : blocked.macs.length;
 		} catch {
-			blockedCount = 0;
+			blockedCount = 'unknown';
 		}
 	}
 

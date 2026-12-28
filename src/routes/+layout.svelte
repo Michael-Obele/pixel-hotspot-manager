@@ -20,6 +20,7 @@
 	}
 
 	async function continueOnboarding(): Promise<void> {
+		if (waitingForGrant) return;
 		const caps = await PhmValidated.getCapabilities();
 		if (caps.shizukuGranted || caps.degradedReason === 'shizuku_not_running') {
 			await finishOnboarding();
@@ -98,7 +99,7 @@
 			it — no password change needed, and other devices are unaffected.
 		</p>
 		<div class="actions">
-			<Button onclick={() => continueOnboarding()}>
+			<Button disabled={waitingForGrant} onclick={() => continueOnboarding()}>
 				{waitingForGrant ? 'Waiting for Shizuku permission…' : 'Continue'}
 			</Button>
 			<Button onclick={() => finishOnboarding()}>Skip for now</Button>
