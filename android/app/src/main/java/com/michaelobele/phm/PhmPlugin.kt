@@ -110,6 +110,11 @@ class PhmPlugin : Plugin() {
     // Fingerprints present at the previous poll cycle (plugin-memory only).
     private val alertTracker = mutableSetOf<String>()
 
+    // Presence set from the latest merge cycle (callback set when callbackLive,
+    // otherwise the ARP-union touched set). Alert tracker pruning follows this.
+    @Volatile
+    private var lastCyclePresence: Set<String> = emptySet()
+
     private fun exactError(e: Throwable): String {
         val cause = if (e is java.lang.reflect.InvocationTargetException) e.targetException ?: e else e
         return cause.javaClass.name + ": " + (cause.message ?: "(no message)")
@@ -356,6 +361,7 @@ class PhmPlugin : Plugin() {
         synchronized(cycleLock) {
             val now = System.currentTimeMillis()
             val snapshot = JSONObject(service.snapshot())
+            val callbackLive = snapshot.optBoolean("callbackLive", false)
             val snapClients = snapshot.optJSONArray("clients") ?: JSArrayRawEmpty
             val arpByMac: Map<String, String> = try {
                 val arpJson = JSONObject(service.arpCat())
@@ -387,9 +393,16 @@ class PhmPlugin : Plugin() {
                 if (blockedMacs.contains(mac)) continue
                 touch(mac, arpByMac[mac], true)
             }
-            for ((mac, ip) in arpByMac) {
-                if (seen.contains(mac) || blockedMacs.contains(mac)) continue
-                touch(mac, ip, true)
+            // Presence source: when the callback is live, the callback MAC set
+            // is association truth — ARP-only entries never create presence
+            // (stale complete ARP rows otherwise mask leaves for minutes).
+            // ARP still enriches IPs for callback MACs above. When the callback
+            // is not live, the ARP-union fallback applies unchanged.
+            if (!callbackLive) {
+                for ((mac, ip) in arpByMac) {
+                    if (seen.contains(mac) || blockedMacs.contains(mac)) continue
+                    touch(mac, ip, true)
+                }
             }
             val left = mutableListOf<ClientState>()
             val it = clientStates.entries.iterator()
@@ -413,6 +426,8 @@ class PhmPlugin : Plugin() {
             for (st in left) {
                 notifyListeners("clientLeft", clientToJS(st))
             }
+            // Presence for alert evaluation: exactly this cycle's touched set.
+            lastCyclePresence = seen.toSet()
             return out
         }
     }
@@ -860,33 +875,56 @@ class PhmPlugin : Plugin() {
      * otherwise falls back to the join rule.
      */
     private fun evaluateAlerts(clients: JSArray) {
-        val current = mutableListOf<Triple<String, String, String?>>()
+        // Presence = this cycle's callback (or fallback union) set, not the
+        // two-miss output list: tracker pruning follows presence, so a client
+        // absent one cycle and back the next is newly-seen again.
+        val presence = lastCyclePresence
+        val byFingerprint = mutableMapOf<String, Triple<String, String, String?>>()
         for (i in 0 until clients.length()) {
             val o = clients.optJSONObject(i) ?: continue
             val fp = o.optString("fingerprint", "")
             if (fp.isEmpty()) continue
             val mac = o.optString("mac", fp)
             val ip = if (o.isNull("ip")) null else o.optString("ip", "").ifEmpty { null }
-            current.add(Triple(fp, mac, ip))
+            byFingerprint[fp] = Triple(fp, mac, ip)
         }
-        val fresh = mutableListOf<Triple<String, String, String?>>()
+        val fresh = mutableListOf<String>()
         synchronized(alertTracker) {
-            for (entry in current) {
-                if (!alertTracker.contains(entry.first)) fresh.add(entry)
+            for (fp in presence) {
+                if (!alertTracker.contains(fp)) fresh.add(fp)
             }
             alertTracker.clear()
-            for (entry in current) alertTracker.add(entry.first)
+            alertTracker.addAll(presence)
         }
-        for ((fp, mac, ip) in fresh) {
+        val hasNotifPermission =
+            context.checkPermission(
+                android.Manifest.permission.POST_NOTIFICATIONS,
+                android.os.Process.myPid(),
+                android.os.Process.myUid()
+            ) == PackageManager.PERMISSION_GRANTED
+        for (fp in fresh) {
+            val entry = byFingerprint[fp]
+            val mac = entry?.second ?: fp
+            val ip = entry?.third
             val unknown = !knownMacs.contains(fp.lowercase())
+            val kind = if (unknown && alertOnUnknown) "unknown" else "join"
+            val enabledForKind = if (kind == "unknown") alertOnUnknown else alertOnJoin
+            if (!enabledForKind) {
+                Log.i(TAG, "alertDecision fp=$fp kind=$kind outcome=skipped:alerts_disabled")
+                continue
+            }
+            if (!hasNotifPermission) {
+                Log.i(TAG, "alertDecision fp=$fp kind=$kind outcome=skipped:permission_missing")
+                continue
+            }
             val shortMac = mac.lowercase()
             val body = if (ip != null) "$shortMac · $ip" else shortMac
-            when {
-                unknown && alertOnUnknown ->
-                    postAlert(fp, "Unknown device joined", body)
-                alertOnJoin ->
-                    postAlert(fp, "Device joined hotspot", body)
+            if (kind == "unknown") {
+                postAlert(fp, "Unknown device joined", body)
+            } else {
+                postAlert(fp, "Device joined hotspot", body)
             }
+            Log.i(TAG, "alertDecision fp=$fp kind=$kind outcome=posted")
         }
     }
 
