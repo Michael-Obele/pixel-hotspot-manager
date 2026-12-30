@@ -50,6 +50,7 @@ export type SettingsRecord = {
 	alertOnJoin: boolean;
 	alertOnUnknown: boolean;
 	watchInBackground: boolean;
+	persistentNotification: boolean;
 	probeIntervalSeconds: number;
 	themeMode: 'system' | 'light' | 'dark';
 	seedColor: string;
@@ -78,6 +79,7 @@ export const DEFAULT_SETTINGS: SettingsRecord = {
 	alertOnJoin: true,
 	alertOnUnknown: true,
 	watchInBackground: true,
+	persistentNotification: true,
 	probeIntervalSeconds: 5,
 	themeMode: 'system',
 	seedColor: DEFAULT_SEED_COLOR,

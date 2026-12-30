@@ -14,7 +14,8 @@ import android.util.Log
 /**
  * Product foreground watch service (app process). Keeps the process alive so
  * the plugin poll loop can evaluate join/unknown alerts in the background.
- * Started/stopped by PhmPlugin according to settings.watchInBackground.
+ * Started/stopped by PhmPlugin according to background-watch, hotspot-on, and
+ * persistent-notification settings.
  */
 class PhmWatchService : Service() {
 
@@ -50,7 +51,7 @@ class PhmWatchService : Service() {
             startForeground(NOTIF_ID, notification)
         }
         Log.i(TAG, "PhmWatchService foreground ($text)")
-        return START_STICKY
+        return START_NOT_STICKY
     }
 
     override fun onDestroy() {

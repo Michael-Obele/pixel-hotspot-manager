@@ -137,6 +137,7 @@ export interface PhmPlugin {
 		alertOnJoin: boolean;
 		alertOnUnknown: boolean;
 		watchInBackground: boolean;
+		showPersistentNotification: boolean;
 		knownMacs: string[];
 	}): Promise<{
 		ok: boolean;
@@ -144,6 +145,7 @@ export interface PhmPlugin {
 		alertOnJoin: boolean;
 		alertOnUnknown: boolean;
 		watchInBackground: boolean;
+		showPersistentNotification: boolean;
 		knownCount: number;
 	}>;
 	openHotspotSettings(): Promise<{ ok: boolean; intent?: string; error?: string }>;
@@ -294,8 +296,8 @@ export function parseProbeResult(raw: unknown): PhmProbeResult {
 
 /**
  * Pushes the wake-relevant settings subset (interval, alert flags,
- * background-watch flag, known-MAC list) to the plugin. Call after every
- * settings write and when watch starts. Never throws.
+ * background-watch flag, showPersistentNotification, known-MAC list) to the
+ * plugin. Call after every settings write and when watch starts. Never throws.
  */
 export async function syncWatchConfig(): Promise<void> {
 	try {
@@ -305,6 +307,7 @@ export async function syncWatchConfig(): Promise<void> {
 			alertOnJoin: settings.alertOnJoin,
 			alertOnUnknown: settings.alertOnUnknown,
 			watchInBackground: settings.watchInBackground,
+			showPersistentNotification: settings.persistentNotification,
 			knownMacs: devices.filter((d) => d.known).map((d) => d.fingerprint)
 		});
 	} catch (e) {

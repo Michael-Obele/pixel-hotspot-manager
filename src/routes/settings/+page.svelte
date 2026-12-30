@@ -108,9 +108,17 @@
 				onchange={(e) => writeSettings({ watchInBackground: (e.currentTarget as HTMLInputElement).checked })}
 			/>
 		</div>
+		<div class="toggle-row">
+			<span>Show persistent notification</span>
+			<Switch
+				checked={settings?.persistentNotification ?? true}
+				onchange={(e) => writeSettings({ persistentNotification: (e.currentTarget as HTMLInputElement).checked })}
+			/>
+		</div>
 		<p class="subtle">
-			Keeps checking while the app is closed, with a persistent notification. Android may
-			still kill it under battery optimisation; Doctor shows the measured state.
+			Keeps checking while the app is closed. The notification appears only while the hotspot
+			is on and the switch above is enabled. Android may still kill it under battery
+			optimisation.
 		</p>
 		<div class="toggle-row">
 			<span>Watch hotspot</span>

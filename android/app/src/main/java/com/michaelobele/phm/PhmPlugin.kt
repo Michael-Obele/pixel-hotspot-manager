@@ -103,6 +103,12 @@ class PhmPlugin : Plugin() {
     private var watchInBackground = false
 
     @Volatile
+    private var showPersistentNotification = true
+
+    @Volatile
+    private var hotspotOnCached = false
+
+    @Volatile
     private var knownMacs: Set<String> = emptySet()
 
     private var pollJob: Job? = null
@@ -1042,6 +1048,7 @@ class PhmPlugin : Plugin() {
         call.getBoolean("alertOnJoin")?.let { alertOnJoin = it }
         call.getBoolean("alertOnUnknown")?.let { alertOnUnknown = it }
         call.getBoolean("watchInBackground")?.let { watchInBackground = it }
+        call.getBoolean("showPersistentNotification")?.let { showPersistentNotification = it }
         call.getArray("knownMacs")?.let { arr ->
             val set = mutableSetOf<String>()
             for (i in 0 until arr.length()) {
@@ -1050,20 +1057,30 @@ class PhmPlugin : Plugin() {
             }
             knownMacs = set
         }
-        if (!watchInBackground && fgsRunning) stopFgs()
         if (watchEnabledCached) {
             // Apply the (possibly new) interval promptly.
             startPollLoop()
-            if (watchInBackground && !fgsRunning) startFgs()
         }
+        syncFgs()
         call.resolve(
             JSObject().put("ok", true)
                 .put("intervalSeconds", watchIntervalSeconds)
                 .put("alertOnJoin", alertOnJoin)
                 .put("alertOnUnknown", alertOnUnknown)
                 .put("watchInBackground", watchInBackground)
+                .put("showPersistentNotification", showPersistentNotification)
                 .put("knownCount", knownMacs.size)
         )
+    }
+
+    private val fgsLock = Any()
+
+    // FGS gate: background watch + hotspot on + showPersistentNotification.
+    private fun syncFgs() {
+        synchronized(fgsLock) {
+            val desired = watchEnabledCached && watchInBackground && showPersistentNotification && hotspotOnCached
+            if (desired && !fgsRunning) startFgs() else if (!desired && fgsRunning) stopFgs()
+        }
     }
 
     private fun startFgs() {
@@ -1091,19 +1108,34 @@ class PhmPlugin : Plugin() {
         pollJob?.cancel()
         pollJob = CoroutineScope(Dispatchers.IO).launch {
             while (isActive) {
+                var hotspotRefreshed = false
                 try {
                     val (_, service) = awaitService(3000)
+                    hotspotOnCached = if (service != null) {
+                        val on = snapshotHotspotFields(service).first == "on"
+                        hotspotRefreshed = true
+                        on
+                    } else {
+                        false
+                    }
+                    syncFgs()
+                    var clientCount = -1
                     if (service != null) {
                         val clients = runCycle(service)
                         evaluateAlerts(clients)
-                        PhmWatchService.liveClientCount = clients.length()
-                        if (fgsRunning) {
-                            runCatching {
-                                context.startService(Intent(context, PhmWatchService::class.java))
-                            }
+                        clientCount = clients.length()
+                    }
+                    PhmWatchService.liveClientCount = if (fgsRunning) clientCount else -1
+                    if (fgsRunning) {
+                        runCatching {
+                            context.startService(Intent(context, PhmWatchService::class.java))
                         }
                     }
                 } catch (e: Exception) {
+                    if (!hotspotRefreshed) {
+                        hotspotOnCached = false
+                        syncFgs()
+                    }
                     Log.w(TAG, "watch poll cycle failed: ${exactError(e)}")
                 }
                 delay(watchIntervalSeconds * 1000L)
@@ -1244,8 +1276,9 @@ class PhmPlugin : Plugin() {
             if (service == null) {
                 if (!enabled) {
                     watchEnabledCached = false
+                    hotspotOnCached = false
                     stopPollLoop()
-                    stopFgs()
+                    syncFgs()
                 }
                 val degraded = degradedObject(outcome)
                 call.resolve(
@@ -1278,14 +1311,16 @@ class PhmPlugin : Plugin() {
                         // cached enable state): reset tracker, (re)start loop/FGS.
                         watchEnabledCached = true
                         synchronized(alertTracker) { alertTracker.clear() }
-                        if (watchInBackground) startFgs()
+                        hotspotOnCached = snapshotHotspotFields(service).first == "on"
+                        syncFgs()
                         startPollLoop()
                     }
                     call.resolve(out)
                 } else {
                     watchEnabledCached = false
+                    hotspotOnCached = false
                     stopPollLoop()
-                    stopFgs()
+                    syncFgs()
                     val parsed = JSONObject(service.stopWatch())
                     call.resolve(
                         JSObject().put("enabled", false).put("callbackLive", false)
